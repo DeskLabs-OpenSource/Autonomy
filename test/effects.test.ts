@@ -125,7 +125,12 @@ test("recusa conhecida permite tentar de novo, com chave e corpo novos", async (
 test("duas conexões ao mesmo tempo fazem uma chamada", async () => {
   const org = db.forOrganization(newOrganization());
   const other = receiver(false);
-  const results = await Promise.all(Array.from({ length: 8 }, () => run(org, { send: async (attempt) => (await sleep(100), other.send(attempt)) })));
+  // A chamada só responde depois de as outras sete voltarem: o resultado não depende da pressa da máquina.
+  let returned = 0;
+  let release = (): void => undefined;
+  const othersReturned = Promise.race([new Promise<void>((resolve) => (release = resolve)), sleep(5000, undefined, { ref: false })]);
+  const attempt = () => run(org, { send: async (sent) => (await othersReturned, other.send(sent)) }).then((result) => (++returned === 7 && release(), result));
+  const results = await Promise.all(Array.from({ length: 8 }, attempt));
   assert.equal(other.calls.length, 1);
   assert.equal(results.filter((result) => result.in_progress).length, 7);
 });
