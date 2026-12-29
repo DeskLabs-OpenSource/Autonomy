@@ -69,11 +69,16 @@ export function canonicalJson(value: unknown): string {
 export const contentHash = (value: unknown): string => `sha256:${createHash("sha256").update(canonicalJson(value)).digest("hex")}`;
 
 /**
- * Para o que é gravado DEPOIS de um fato (recibo, resultado, erro): tira o `U+0000` em vez de recusar,
+ * Para o que é gravado DEPOIS de um fato (recibo, resultado, erro): tira o `U+0000` e troca o meio
+ * emoji (substituto solto, comum em texto cortado) em vez de recusar, em valores e em nomes de campo,
  * porque perder o registro de algo que já aconteceu é pior que perder um caractere.
  */
-export const storableText = (text: string): string => text.replaceAll("\u0000", "");
+export const storableText = (text: string): string => text.toWellFormed().replaceAll("\u0000", "");
 export const storableJson = (value: unknown): string =>
-  JSON.stringify(value ?? null, (_key, item: unknown) => (typeof item === "string" ? storableText(item) : item)) ?? "null";
+  JSON.stringify(value ?? null, (_key, item: unknown) => {
+    if (typeof item === "string") return storableText(item);
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return item;
+    return Object.fromEntries(Object.entries(item).map(([key, field]) => [storableText(key), field]));
+  }) ?? "null";
 
 export const messageOf = (error: unknown): string => storableText(error instanceof Error ? error.message : String(error));
