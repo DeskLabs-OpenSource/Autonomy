@@ -31,6 +31,11 @@ create table autonomy.effects (
   -- O corpo exato, só enquanto pode ser repetido. Resolvido o efeito, ficam a prova (hash) e o recibo.
   body text,
   body_hash text not null,
+  -- Uma tentativa com esta chave ficou sem resposta. Enquanto for verdade, a recusa da tentativa seguinte
+  -- não encerra a operação: a primeira pode ter chegado.
+  in_doubt boolean not null default false,
+  -- Até quando o receptor ainda pode começar o que já foi enviado; nulo se ele não garante prazo.
+  expires_at timestamptz,
   outcome text not null default 'unknown' check (outcome in ('applied', 'not_applied', 'unknown')),
   attempts integer not null default 1,
   -- Quem está com a chamada no ar agora, e até quando se espera por ele.
@@ -40,6 +45,10 @@ create table autonomy.effects (
   reason text,
   resolved_by text check (resolved_by in ('response', 'query', 'person')),
   resolved_at timestamptz,
+  -- Quando `on_applied` gravou o fato do produto; nulo num aplicado: ainda falta gravar.
+  on_applied_at timestamptz,
+  -- O que se soube de outra chave desta operação, em ordem. Outra chave com `applied`: saiu duas vezes.
+  other_keys jsonb not null default '[]',
   created_at timestamptz not null default clock_timestamp(),
   updated_at timestamptz not null default clock_timestamp(),
   unique (organization_id, operation),
@@ -49,6 +58,19 @@ create table autonomy.effects (
 );
 create index effects_unknown_idx on autonomy.effects (organization_id, updated_at) where outcome = 'unknown';
 create index effects_slot_idx on autonomy.effects (organization_id, slot, seq) where slot is not null;
+
+-- Aplicado é fato: nem um `update` à mão o desfaz, porque a operação voltaria a sair.
+create function autonomy.effects_before_update() returns trigger language plpgsql as $$
+begin
+  if old.outcome = 'applied'
+     and (new.outcome, new.receipt, new.idempotency_key, new.body_hash) is distinct from (old.outcome, old.receipt, old.idempotency_key, old.body_hash) then
+    raise exception 'effect % is already applied', old.id using errcode = 'object_not_in_prerequisite_state';
+  end if;
+  return new;
+end
+$$;
+create trigger effects_before_update before update on autonomy.effects
+  for each row execute function autonomy.effects_before_update();
 
 alter table autonomy.effects enable row level security;
 alter table autonomy.effects force row level security;

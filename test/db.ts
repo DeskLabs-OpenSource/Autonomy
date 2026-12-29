@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import pg from "pg";
 import type { Query, Transact } from "../src/shared.ts";
 
@@ -86,6 +87,18 @@ export async function createTestDb(modules: Module[]): Promise<TestDb> {
       await withClient(ADMIN_URL!, (client) => client.query(`drop database if exists ${name} with (force)`));
     },
   };
+}
+
+/**
+ * Espera alguma conexão deste banco ficar presa numa trava. É como um teste sabe que o outro lado já
+ * chegou ao ponto de disputa, sem depender da pressa da máquina.
+ */
+export async function untilBlocked(db: TestDb): Promise<"bloqueado"> {
+  for (;;) {
+    const { rows } = await db.admin("select 1 from pg_locks join pg_stat_activity using (pid) where not granted and datname = current_database()");
+    if (rows.length > 0) return "bloqueado";
+    await sleep(20);
+  }
 }
 
 export const newOrganization = (): string => randomUUID();

@@ -198,6 +198,114 @@ test("sexta, segunda e sexta de novo são operações diferentes; só repetir na
   assert.deepEqual(other.applied.map((attempt) => attempt.body), [{ day: "sexta" }, { day: "segunda" }, { day: "sexta" }, { day: "sexta" }]);
 });
 
+test("resposta perdida e depois recusa: a dúvida da primeira continua, com a mesma chave", async () => {
+  const org = db.forOrganization(newOrganization());
+  const other = receiver(true);
+  const first = await run(org, { key_ttl_seconds: DAY, send: (attempt) => other.send(attempt, true) });
+  const refused = await run(org, { key_ttl_seconds: DAY, send: async () => ({ outcome: "not_applied", reason: "ECONNREFUSED", retryable: true }) });
+  assert.deepEqual([refused.outcome, refused.retryable, refused.effect.reason, refused.effect.body], ["unknown", false, "ECONNREFUSED", '{"valor":1}']);
+  const third = await run(org, { key_ttl_seconds: DAY, send: (attempt) => other.send(attempt) });
+  assert.deepEqual([third.outcome, third.effect.idempotency_key, other.applied.length], ["applied", first.effect.idempotency_key, 1]);
+});
+
+test("a recusa encerra a dúvida se gastou a chave, ou se a ausência foi provada depois do prazo enviado", async () => {
+  const refuse = async (): Promise<SendResult> => ({ outcome: "not_applied", reason: "recusado" });
+  const lose = (): Promise<SendResult> => Promise.reject(new Error("timeout"));
+  const absent = async (): Promise<CheckResult> => ({ found: false, absence_is_proof: true });
+
+  const spent = db.forOrganization(newOrganization());
+  await run(spent, { key_ttl_seconds: DAY, send: lose });
+  assert.equal((await run(spent, { key_ttl_seconds: DAY, send: async () => ({ outcome: "not_applied", reason: "horário ocupado", key_spent: true }) })).outcome, "not_applied");
+
+  const timed = db.forOrganization(newOrganization());
+  const ask = (seconds_later: number, send: RunEffectRequest["send"], expiry_honored = true) => run(timed, { check: absent, expiry_honored, flight_seconds: 60, now: seconds(T0, seconds_later), send });
+  let sent: Date | undefined;
+  await ask(0, (attempt) => ((sent = attempt.expires_at), lose()));
+  assert.deepEqual(sent, seconds(T0, 60));
+  assert.equal((await ask(59, refuse)).outcome, "unknown", "o primeiro pedido ainda pode chegar");
+  // A segunda tentativa, aos 59, também levou prazo: vale até os 119.
+  assert.equal((await ask(118, refuse)).outcome, "unknown");
+  assert.equal((await ask(300, refuse)).outcome, "not_applied");
+
+  const untimed = db.forOrganization(newOrganization());
+  await run(untimed, { check: absent, send: lose });
+  assert.equal((await run(untimed, { check: absent, now: seconds(T0, DAY), send: refuse })).outcome, "unknown", "sem prazo garantido, ausência não encerra");
+});
+
+test("a pessoa disse que não, e a primeira tentativa respondeu depois: recibo com a chave dele, e a outra chave não some", async () => {
+  const org = db.forOrganization(newOrganization());
+  const begin = (body: number, at: number) => org((q) => beginEffect(q, { operation: "op", body, flight_seconds: 1, now: seconds(T0, at) }));
+  const first = await begin(1, 0);
+  await org((q) => resolveEffect(q, { operation: "op", outcome: "not_applied", by: "pessoa:1", reason: "não vi lá", now: seconds(T0, 2) }));
+  const second = await begin(2, 3);
+  assert.ok(first.action === "send" && second.action === "send" && first.effect.idempotency_key !== second.effect.idempotency_key);
+  const late = await org((q) => settleEffect(q, first.effect, first.token, { outcome: "applied", receipt: "recibo-1" }));
+  assert.deepEqual([late.effect.receipt, late.effect.idempotency_key, late.effect.body_hash], ["recibo-1", first.effect.idempotency_key, first.effect.body_hash]);
+  assert.deepEqual(late.effect.other_keys, [{ idempotency_key: second.effect.idempotency_key, outcome: "unknown" }]);
+  const { effect, settled } = await org((q) => settleEffect(q, second.effect, second.token, { outcome: "applied", receipt: "recibo-2" }));
+  assert.deepEqual([settled, effect.receipt, effect.other_keys.at(-1)], [false, "recibo-1", { idempotency_key: second.effect.idempotency_key, outcome: "applied", receipt: "recibo-2" }]);
+});
+
+test("aplicado por uma pessoa, o fato do produto entra na chamada seguinte, uma vez", async () => {
+  const org = db.forOrganization(newOrganization());
+  const request: Partial<RunEffectRequest> & Pick<RunEffectRequest, "send"> = {
+    operation: "fato-2",
+    send: () => Promise.reject(new Error("timeout")),
+    on_applied: async (q, effect) => void (await q("insert into public.facts values ($1)", [`${effect.operation}/${effect.receipt}`])),
+  };
+  await run(org, request);
+  await org((q) => resolveEffect(q, { operation: "fato-2", outcome: "applied", by: "pessoa:1", reason: "está lá", receipt: "n-7" }));
+  const results = await Promise.all([run(org, request), run(org, request), run(org, request)]);
+  assert.ok(results.every((result) => result.outcome === "applied" && result.deduplicated));
+  assert.deepEqual((await db.admin("select operation from public.facts where operation like 'fato-2%'")).rows, [{ operation: "fato-2/n-7" }]);
+});
+
+test("autorizar entra na transação da chave: recusou, nada foi gravado nem enviado; repetir não pede de novo", async () => {
+  const org = db.forOrganization(newOrganization());
+  const other = receiver(true);
+  let asked = 0;
+  await assert.rejects(run(org, { authorize: () => Promise.reject(new Error("sem aprovação")), send: (attempt) => other.send(attempt) }), /sem aprovação/);
+  assert.deepEqual([other.calls.length, (await org((q) => q("select * from autonomy.effects"))).rows.length], [0, 0]);
+  const authorize = async (): Promise<void> => void (asked += 1);
+  await run(org, { authorize, send: async () => ({ outcome: "not_applied", reason: "fora do ar" }) });
+  await run(org, { authorize, key_ttl_seconds: DAY, send: (attempt) => other.send(attempt, true) });
+  await run(org, { authorize, key_ttl_seconds: DAY, send: async () => ({ outcome: "not_applied", reason: "recusado", key_spent: true }) });
+  assert.equal(asked, 1);
+  await run(org, { authorize, body: { valor: 2 }, send: (attempt) => other.send(attempt) });
+  assert.equal(asked, 2, "conteúdo novo, autorização nova");
+});
+
+test("recibo com meio emoji ou U+0000, em valor ou em nome de campo, não se perde", async () => {
+  const org = db.forOrganization(newOrganization());
+  const { outcome, effect } = await run(org, { send: async () => ({ outcome: "applied", receipt: { previa: "oi 😀".slice(0, -1), "cam\u0000po": "a\u0000b" } }) });
+  assert.deepEqual([outcome, effect.receipt], ["applied", { previa: "oi \ufffd", campo: "ab" }]);
+});
+
+test("aplicado não volta atrás nem com update à mão", async () => {
+  const org = db.forOrganization(newOrganization());
+  await run(org, { send: async () => ({ outcome: "applied", receipt: 1 }) });
+  for (const set of ["outcome = 'not_applied'", "receipt = '2'", "idempotency_key = gen_random_uuid()"]) {
+    await assert.rejects(org((q) => q(`update autonomy.effects set ${set}`)), { code: "55000" }, set);
+  }
+});
+
+test("texto refeito na incerteza é outra operação, e o pedido pendente é dito", async () => {
+  const org = db.forOrganization(newOrganization());
+  const other = receiver(true);
+  const say = async (text: string, loseAnswer: boolean) => {
+    const named = await org((q) => operationFor(q, "conversa-1/avisar", text));
+    await runEffect(org, { ...named, body: text, now: T0, key_ttl_seconds: DAY, send: (attempt) => other.send(attempt, loseAnswer) });
+    return [named.seq, named.unresolved.map((one) => one.body)];
+  };
+  assert.deepEqual(await say("Sexta às 15h.", true), [1, []]);
+  assert.deepEqual(await say("Sexta, 15h.", true), [2, ['"Sexta às 15h."']]);
+  assert.deepEqual(await say("Sexta às 15h.", true), [1, ['"Sexta, 15h."']], "o primeiro pedido, ainda incerto, é ele mesmo");
+  assert.equal(other.applied.length, 2);
+  // Outro pedido aplicado depois: voltar ao primeiro é outra intenção, e a dúvida dele continua à vista.
+  assert.deepEqual(await say("Segunda.", false), [3, ['"Sexta, 15h."', '"Sexta às 15h."']]);
+  assert.deepEqual(await say("Sexta às 15h.", false), [4, ['"Sexta, 15h."', '"Sexta às 15h."']]);
+});
+
 test("uma pessoa resolve o incerto, mas não com a chamada no ar", async () => {
   const org = db.forOrganization(newOrganization());
   await org((q) => beginEffect(q, { operation: "op", body: 1, flight_seconds: 60, now: T0 }));
