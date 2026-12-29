@@ -8,22 +8,26 @@ import {
   claimExecution,
   completeExecution,
   deferExecution,
+  externalState,
   failExecution,
   getExecution,
   heartbeat,
   listPendingItems,
+  lockTree,
   nextWakeAt,
   provideInput,
   resolvePendingItem,
+  retryExecution,
   spawnChild,
   submitExecution,
+  suspendExecution,
   sweepExecutions,
   type Execution,
   type RootExecution,
 } from "../src/executions.ts";
 import { AutonomyError, type Query, type Transact } from "../src/shared.ts";
 import { workOnce, type Handler, type WorkOptions } from "../src/worker.ts";
-import { createTestDb, newOrganization, seconds, type TestDb } from "./db.ts";
+import { createTestDb, newOrganization, seconds, untilBlocked, type TestDb } from "./db.ts";
 
 let db: TestDb;
 let organization: string;
@@ -74,6 +78,30 @@ test("reserva vencida volta para a fila, e quem a perdeu não grava mais nada", 
   assert.equal(await org((q) => heartbeat(q, leaseOf(first), { lease_seconds: 60, now: seconds(T0, 71) })), null);
   assert.equal((await org((q) => completeExecution(q, leaseOf(second)))).state, "completed");
 });
+
+/** Uma transação aberta sobre uma execução de reserva vencida: a fila das outras organizações anda? */
+async function hangs(hold: (q: Query, id: string) => Promise<unknown>): Promise<void> {
+  await submit();
+  const lease = leaseOf(await claim());
+  let release = (): void => undefined;
+  let ready = (): void => undefined;
+  const held = new Promise<void>((resolve) => (ready = resolve));
+  const holding = org(async (q) => {
+    await hold(q, lease.id);
+    await new Promise<void>((resolve) => ((release = resolve), ready()));
+  });
+  await held;
+  const other = db.forOrganization(newOrganization());
+  await other((q) => submitExecution(q, { kind: "outro", agent: "a", goal: "g", now: T0 }));
+  const worked = work({ outro: async () => 1 }, { now: () => seconds(T0, 61) });
+  const first = await Promise.race([worked, untilBlocked(db)]);
+  release();
+  await Promise.all([holding, worked]);
+  assert.equal(typeof first === "string" ? first : first?.state, "completed");
+  assert.deepEqual((await db.system((q) => sweepExecutions(q, { now: seconds(T0, 61) }))).map((one) => one.id), [lease.id], "solta, ela é recolhida");
+}
+test("uma transação pendurada com a árvore trancada não para a fila de outra organização", () => hangs(lockTree));
+test("uma conexão presa numa linha não para a fila de outra organização", () => hangs((q, id) => q("update autonomy.executions set updated_at = updated_at where id = $1", [id])));
 
 test("a batida segura a reserva, até o tempo máximo da tentativa", async () => {
   await submit();
@@ -292,6 +320,72 @@ test("erro definitivo não tenta de novo; nome de passo repetido e teto de passo
   await work({ video: async (ctx) => { await ctx.step("a", async () => 1); await assert.rejects(ctx.step("a", async () => 2), { code: "invalid_request" }); } });
 });
 
+test("passo que devolve texto cortado no meio de um emoji é guardado", async () => {
+  const { id } = await submit({ now: new Date() });
+  assert.equal((await work({ video: (ctx) => ctx.step("previa", async () => "oi 😀".slice(0, -1)) }))?.state, "completed");
+  assert.equal((await get(id)).result, "oi \ufffd");
+});
+
+test("encerrar por regra é canceled, e abre pendência quando ninguém decidiu", async () => {
+  const quiet = await submit({ now: new Date() });
+  await work({ video: async (ctx) => ctx.cancel("a pessoa negou") });
+  assert.deepEqual(await get(quiet.id).then((one) => [one.state, one.outcome, one.error]), ["canceled", "not_applied", "a pessoa negou"]);
+  assert.equal((await org((q) => listPendingItems(q))).length, 0);
+  const { id } = await submit({ now: new Date() });
+  await work({ video: async (ctx) => ctx.cancel("ninguém respondeu", { needs_person: true }) });
+  assert.deepEqual((await org((q) => listPendingItems(q))).map((item) => [item.execution_id, item.reason]), [[id, "ninguém respondeu"]]);
+});
+
+test("refazer a que falhou continua dos passos dados, uma vez, com quem autorizou", async () => {
+  const { id } = await submit({ now: new Date(), max_attempts: 1, agent_version: "1" });
+  const ran: string[] = [];
+  let broken = true;
+  const handler: Handler = async (ctx) => {
+    await ctx.step("cobrar", async () => ran.push("cobrar"));
+    const answer = await ctx.waitFor("ok", { deadline_seconds: 60 });
+    await ctx.step("avisar", async () => {
+      ran.push("avisar");
+      if (broken) throw new Error("fora do ar");
+    });
+    return answer;
+  };
+  await assert.rejects(org((q) => retryExecution(q, { id, by: "pessoa:1" })), { code: "invalid_request" });
+  await work({ video: handler });
+  await work({ video: handler }, { now: () => seconds(new Date(), 61) });
+  assert.equal((await get(id)).state, "failed");
+
+  const [first, second] = await Promise.all([1, 2].map(() => org((q) => retryExecution(q, { id, by: "pessoa:1", agent_version: "2" }))));
+  assert.deepEqual([first!.execution.id, [first!.created, second!.created].sort()], [second!.execution.id, [false, true]]);
+  const again = first!.execution;
+  assert.deepEqual([again.operation_id, again.retry_of, again.correlation_id, again.causation_id, again.agent_version], [id, id, id, id, "2"]);
+  assert.equal((await org((q) => listPendingItems(q))).length, 0);
+  assert.deepEqual((await db.admin("select resolved_by, resolution from autonomy.pending_items")).rows, [{ resolved_by: "pessoa:1", resolution: `retried as ${again.id}` }]);
+
+  broken = false;
+  assert.equal((await work({ video: handler }))?.state, "input_required", "a espera que venceu sem resposta é refeita");
+  await org((q) => provideInput(q, { execution_id: again.id, name: "ok", value: "sim" }));
+  assert.equal((await work({ video: handler }))?.state, "completed");
+  assert.deepEqual(ran, ["cobrar", "avisar", "avisar"]);
+  assert.equal((await get(id)).state, "failed", "a antiga continua como terminou");
+});
+
+test("para outro produto, só a espera por quem pediu é input_required", () => {
+  const at = (state: Execution["state"], waiting_for: string | null, started_at: Date | null = T0) => externalState({ state, waiting_for, started_at }, ["endereco"]);
+  assert.deepEqual(
+    [at("input_required", "input:endereco"), at("input_required", "input:aprovacao"), at("input_required", "children:partes"), at("submitted", null), at("submitted", null, null), at("failed", null)],
+    ["input_required", "working", "working", "working", "submitted", "failed"],
+  );
+});
+
+test("depois do pedido de cancelamento a resposta não entra, e concluir sem saber o efeito é recusado", async () => {
+  const { id } = await submit();
+  const lease = leaseOf(await claim());
+  await assert.rejects(org((q) => q("update autonomy.executions set state = 'completed', outcome = 'unknown' where id = $1", [id])), { code: "23514" });
+  await org((q) => cancelExecution(q, id));
+  assert.equal(await org((q) => provideInput(q, { execution_id: id, name: "ok", value: 1 })), false);
+  assert.ok(lease.token);
+});
+
 test("recusar o trabalho não abre pendência", async () => {
   const { id } = await submit({ now: new Date() });
   assert.equal((await work({ video: async (ctx) => ctx.reject("fora do escopo") }))?.state, "rejected");
@@ -375,6 +469,53 @@ test("EXPERIMENTAL: o pai dorme e acorda quando o último filho termina, mesmo c
     const done = await work({ video });
     assert.equal(done?.state, "completed");
     assert.deepEqual((await get(done!.execution.id)).result, { timed_out: false, results: ["edicao", "narrativa", "visual"] });
+  }
+});
+
+test("EXPERIMENTAL: dois filhos terminando ao mesmo tempo, com a ordem fixada, acordam o pai", async () => {
+  const { id } = await submit();
+  const parent = await claim();
+  for (const agent of ["narrativa", "visual"]) await org((q) => spawnChild(q, leaseOf(parent), child(agent)));
+  await org((q) => suspendExecution(q, leaseOf(parent), { waiting_for: "children:partes", deadline_seconds: 3600, now: T0 }));
+  const [one, two] = [leaseOf(await claim(T0, ["parte"])), leaseOf(await claim(T0, ["parte"]))];
+  let second: Promise<Execution> | undefined;
+  await org(async (q) => {
+    await completeExecution(q, one, { now: T0 });
+    // O segundo termina antes de o primeiro confirmar: ou espera a trava, ou não o vê.
+    second = org((other) => completeExecution(other, two, { now: T0 }));
+    await Promise.race([second, untilBlocked(db)]);
+  });
+  await second;
+  assert.equal((await get(id)).state, "submitted");
+});
+
+test("EXPERIMENTAL: delegar e cancelar ao mesmo tempo não travam um ao outro", async () => {
+  const { id } = await submit({ now: new Date() });
+  let canceling: Promise<Execution | null> | undefined;
+  const result = await work({
+    video: async (ctx) => {
+      await ctx.tx("delegar", async (q) => {
+        canceling = org((other) => cancelExecution(other, id));
+        canceling.catch(() => undefined);
+        await untilBlocked(db);
+        return (await spawnChild(q, ctx.lease, { kind: "parte", agent: "narrativa", goal: "g" })).id;
+      });
+      await canceling;
+      await ctx.step("depois", async () => assert.fail("já foi cancelada"));
+    },
+  });
+  assert.equal((await canceling)?.id, id);
+  assert.equal(result?.state, "canceled");
+  assert.deepEqual((await db.admin("select state from autonomy.executions")).rows, [{ state: "canceled" }, { state: "canceled" }]);
+});
+
+test("sem filtro na consulta, o banco ainda esconde execução, passo e pendência de outra organização", async () => {
+  await submit({ now: new Date(), max_attempts: 1 });
+  await work({ video: async (ctx) => { await ctx.step("a", async () => 1); throw new Error("x"); } });
+  const other = db.forOrganization(newOrganization());
+  for (const table of ["executions", "execution_steps", "pending_items"]) {
+    assert.equal((await db.admin(`select 1 from autonomy.${table}`)).rows.length, 1, table);
+    assert.equal((await other((q) => q(`select 1 from autonomy.${table}`))).rows.length, 0, table);
   }
 });
 

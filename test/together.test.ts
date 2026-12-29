@@ -3,17 +3,17 @@ import { readFileSync } from "node:fs";
 import { after, before, test } from "node:test";
 import { consumeApproval, decideApproval, listPendingApprovals, requestApproval } from "../src/approvals.ts";
 import { getBudget, reserveBudget, setBudget, settleBudget } from "../src/budget.ts";
-import { runEffect } from "../src/effects.ts";
 import { readEvents, recordEvent } from "../src/events.ts";
-import { provideInput, submitExecution } from "../src/executions.ts";
+import { getExecution, provideInput, submitExecution } from "../src/executions.ts";
 import { AutonomyError, contentHash, type Transact } from "../src/shared.ts";
 import { workOnce, type Handler } from "../src/worker.ts";
-import { createTestDb, newOrganization, type Module, type TestDb } from "./db.ts";
+import { createTestDb, newOrganization, seconds, type Module, type TestDb } from "./db.ts";
 
 const MODULES: Module[] = ["events", "budget", "approvals", "executions", "effects"];
 let db: TestDb;
 before(async () => {
   db = await createTestDb(MODULES);
+  await db.admin(read("../sql/executions-events.sql"));
 });
 after(() => db.close());
 
@@ -45,8 +45,8 @@ test("pedir, aprovar, reservar, publicar uma vez e registrar", async () => {
     const content = { video: "v1", canal: "principal" };
     const approvalId = await ctx.tx("pedir", (q) =>
       requestApproval(q, { action, content, requested_by: ctx.execution.agent, expires_in_seconds: 3600, correlation_id: ctx.execution.correlation_id }).then((approval) => approval.id));
-    const answer = await ctx.waitFor("publicar", { deadline_seconds: 3600 });
-    if (!answer.answered) throw new AutonomyError("approval_expired", "ninguém respondeu");
+    const answer = await ctx.waitFor("decisao", { deadline_seconds: 3600 });
+    if (!answer.answered) return ctx.cancel("ninguém respondeu", { needs_person: true });
     // A aprovação é gasta e o valor é reservado juntos, e antes do efeito.
     await ctx.tx("autorizar", async (q) => {
       const consumed = await consumeApproval(q, { id: approvalId, action, content, consumed_by: ctx.execution.id });
@@ -54,20 +54,23 @@ test("pedir, aprovar, reservar, publicar uma vez e registrar", async () => {
       const reserved = await reserveBudget(q, { ...budget, key: ctx.execution.id, amount: 30 });
       if (!reserved.ok) throw new AutonomyError("budget_exceeded", reserved.reason);
     });
-    return ctx.step("publicar", async ({ operation }) => {
-      const { outcome } = await runEffect(org, {
-        operation,
-        body: content,
-        send: async ({ body }) => (published.push(body), { outcome: "applied" }),
-        on_applied: async (q) => {
-          await settleBudget(q, { ...budget, key: ctx.execution.id, spent: 25 });
-          await recordEvent(q, { type: "video.publicado", subject: content.video, correlation_id: ctx.execution.correlation_id, causation_id: ctx.execution.id });
-        },
-      });
-      return outcome;
+    const done = await ctx.effect("publicar", {
+      body: content,
+      send: async ({ body }) => {
+        published.push(body);
+        if (published.length === 1) throw new Error("a resposta se perdeu");
+        return { outcome: "applied" };
+      },
+      key_ttl_seconds: 86_400,
+      on_applied: async (q) => {
+        await settleBudget(q, { ...budget, key: ctx.execution.id, spent: 25 });
+        await recordEvent(q, { type: "video.publicado", subject: content.video, correlation_id: ctx.execution.correlation_id, causation_id: ctx.execution.id });
+      },
     });
+    if (done.outcome !== "applied") throw new AutonomyError("publish_refused", done.reason);
+    return "publicado";
   };
-  const work = () => workOnce({ system: db.system, forOrganization: db.forOrganization, handlers: { publicar: publish } });
+  const work = (after = 0) => workOnce({ system: db.system, forOrganization: db.forOrganization, handlers: { publicar: publish }, now: () => seconds(new Date(), after) });
 
   await org((q) => setBudget(q, { ...budget, limit: 100 }));
   const { execution } = await org((q) => submitExecution(q, { kind: "publicar", agent: "editor", goal: "publicar o vídeo" }));
@@ -75,10 +78,13 @@ test("pedir, aprovar, reservar, publicar uma vez e registrar", async () => {
   const [approval] = await org((q) => listPendingApprovals(q));
   await org(async (q) => {
     await decideApproval(q, { id: approval!.id, content_hash: approval!.content_hash, decision: "approved", decided_by: "pessoa:1" });
-    await provideInput(q, { execution_id: execution.id, name: "publicar", value: approval!.id });
+    await provideInput(q, { execution_id: execution.id, name: "decisao", value: { decision: "approved" } });
   });
-  assert.equal((await work())?.state, "completed");
-  assert.deepEqual(published, [{ video: "v1", canal: "principal" }]);
+  // Perdida a resposta, a execução não diz que publicou: volta à fila e repete com a mesma chave.
+  assert.equal((await work())?.state, "submitted");
+  assert.equal((await org((q) => getExecution(q, execution.id)))?.outcome, "unknown");
+  assert.equal((await work(11))?.state, "completed");
+  assert.deepEqual(published, Array(2).fill({ video: "v1", canal: "principal" }));
   assert.deepEqual(await org((q) => getBudget(q, budget)).then((left) => [left?.spent, left?.reserved]), [25, 0]);
-  assert.deepEqual((await org((q) => readEvents(q, { correlation_id: execution.correlation_id }))).map((event) => event.type), ["video.publicado"]);
+  assert.deepEqual((await org((q) => readEvents(q, { correlation_id: execution.correlation_id }))).map((event) => event.type), ["video.publicado", "execution.completed"]);
 });

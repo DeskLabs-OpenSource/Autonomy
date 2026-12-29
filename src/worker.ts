@@ -1,3 +1,4 @@
+import { runEffect, type Effect, type RunEffectRequest } from "./effects.ts";
 import {
   claimExecution,
   completeExecution,
@@ -11,13 +12,19 @@ import {
   rejectExecution,
   suspendExecution,
   sweepExecutions,
+  type Delay,
   type Execution,
   type ExecutionState,
   type Lease,
 } from "./executions.ts";
-import { AutonomyError, messageOf, requireText, storableJson, type Query, type Transact } from "./shared.ts";
+import { AutonomyError, messageOf, requireText, storableJson, type Outcome, type Query, type Transact } from "./shared.ts";
 
+/** `answered` quer dizer que alguém respondeu, e não que aprovou: a decisão está em `value`. */
 export type Answer = { answered: true; value: any } | { answered: false };
+/** O desfecho conhecido de um efeito. `unknown` nunca chega aqui. */
+export type EffectOutcome = { outcome: "applied"; receipt: any } | { outcome: "not_applied"; reason: string };
+/** O pedido a `runEffect`; sem `operation`, a identidade é a da execução e do nome do passo. */
+export type EffectStep = Omit<RunEffectRequest, "operation" | "now"> & { operation?: string };
 export interface ChildrenResult {
   timed_out: boolean;
   children: Pick<Execution, "id" | "agent" | "state" | "outcome" | "result" | "error">[];
@@ -30,28 +37,44 @@ export interface ExecutionContext {
   /** Aborta quando a posse acaba ou o cancelamento é pedido. Passe adiante em toda chamada longa. */
   signal: AbortSignal;
   /**
-   * Um passo com nome único. Já dado: devolve o resultado gravado, sem rodar. O processo pode morrer
-   * entre o efeito e a gravação, e aí o passo roda de novo: efeito externo dentro dele usa `runEffect`,
-   * com `operation` como identidade.
+   * Um passo com nome único, para trabalho que pode repetir. Já dado: devolve o resultado gravado, sem
+   * rodar. O processo pode morrer entre o trabalho e a gravação, e aí o passo roda de novo: o que muda
+   * algo fora do produto é `effect`, e não `step`.
    */
-  step<T>(name: string, fn: (info: { operation: string; signal: AbortSignal }) => Promise<T>): Promise<T>;
+  step<T>(name: string, fn: (info: { signal: AbortSignal }) => Promise<T>): Promise<T>;
+  /**
+   * Um efeito externo como passo: o caminho único que une `runEffect` e a execução (exige o SQL de
+   * `effects`). Só guarda desfecho conhecido. Com outra tentativa no ar, adia até o fim dela sem gastar
+   * tentativa. Em `unknown`, ou recusa `retryable`, lança para tentar de novo com a mesma identidade.
+   * Enquanto um efeito está sem desfecho, a execução não consegue terminar como concluída nem recusada.
+   */
+  effect(name: string, request: EffectStep): Promise<EffectOutcome>;
   /** Um passo que só escreve no banco do produto: o trabalho e a marca de feito na mesma transação. */
   tx<T>(name: string, fn: (q: Query) => Promise<T>): Promise<T>;
-  /** Para em `input_required` até `provideInput` ou o prazo. Sem resposta, `answered: false`: trate como não. */
+  /**
+   * Para em `input_required` até `provideInput` ou o prazo. Sem resposta, `answered: false`: trate como não.
+   * Com resposta, leia `value`: negar também é responder. Estado para outro produto ver: `externalState`.
+   */
   waitFor(name: string, options: { deadline_seconds: number }): Promise<Answer>;
   /** EXPERIMENTAL. Para até todos os filhos terminarem, ou o prazo. */
   waitForChildren(name: string, options: { deadline_seconds: number }): Promise<ChildrenResult>;
   /** Devolve à fila sem gastar tentativa. */
-  defer(options: { delay_seconds: number; reason: string }): Promise<never>;
+  defer(options: { reason: string } & Delay): Promise<never>;
   /** Recusa o trabalho, antes de qualquer efeito. */
   reject(reason: string): Promise<never>;
   /** Termina em `completed` sem ter feito o que o objetivo pedia (`not_applied`). Quem fez só devolve o valor. */
   finishWithoutEffect(result: unknown): Promise<never>;
+  /**
+   * Encerra em `canceled` por regra, e não por defeito: aprovação negada ou vencida, teto atingido. Se
+   * ninguém decidiu isso, passe `needs_person`, que abre pendência. O desfecho é o dos efeitos de `effect`.
+   */
+  cancel(reason: string, options?: { needs_person?: boolean }): Promise<never>;
 }
 
 /**
  * Roda do começo a cada retomada; os passos já dados devolvem o que gravaram. O valor devolvido é o
- * resultado. Lançar `AutonomyError` com `retry: "never"` encerra; outro erro tenta de novo com espera.
+ * resultado, com desfecho `applied`, a não ser que todos os efeitos de `effect` tenham sido recusados.
+ * Lançar `AutonomyError` com `retry: "never"` encerra; outro erro tenta de novo com espera.
  */
 export type Handler = (ctx: ExecutionContext) => Promise<unknown>;
 
@@ -71,6 +94,7 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
   const at = (): { now?: Date } => (options.now === undefined ? {} : { now: options.now() });
   const controller = new AbortController();
   const used = new Set<string>();
+  const effects: Outcome[] = [];
   let stopped: ExecutionState | undefined;
   let canceling = false;
   let lost!: (error: AutonomyError) => void;
@@ -108,14 +132,17 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
   const saved = async (q: Query, name: string): Promise<{ output: any } | undefined> =>
     (await q("select output from autonomy.execution_steps where execution_id = $1 and name = $2", [lease.id, name])).rows[0];
 
-  /** Renova a posse, confere cancelamento e teto de passos, e deixa escrito que passo é este. */
-  const enter = async (q: Query, name: string): Promise<{ output: any } | undefined> => {
+  /** Renova a posse, confere cancelamento e teto de passos, e deixa escrito que passo é este, e se é um efeito. */
+  const enter = async (q: Query, name: string, opens = false): Promise<{ output: any } | undefined> => {
     await beat(q);
     const done = await saved(q, name);
     if (done) return done;
     const { rows } = await q("select count(*)::int as steps from autonomy.execution_steps where execution_id = $1", [lease.id]);
     if (rows[0].steps >= execution.max_steps) throw new AutonomyError("step_limit_exceeded", `execution ${lease.id} reached ${execution.max_steps} steps`);
-    await q("update autonomy.executions set next_step = $3 where id = $1 and lease_token = $2", [lease.id, lease.token, name]);
+    await q(
+      "update autonomy.executions set next_step = $3, open_effects = case when $4 then array_append(array_remove(open_effects, $3), $3) else open_effects end where id = $1 and lease_token = $2",
+      [lease.id, lease.token, name, opens],
+    );
     return undefined;
   };
   /** Grava o passo com a linha da execução trancada: quem perdeu a posse não grava nem confirma nada. */
@@ -127,6 +154,8 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
     // O mesmo valor que a retomada vai ler: quem usa o resultado não vê diferença entre as duas.
     return JSON.parse(text);
   };
+  /** O efeito tem desfecho conhecido: já não impede a execução de terminar. */
+  const close = (q: Query, name: string) => q("update autonomy.executions set open_effects = array_remove(open_effects, $3) where id = $1 and lease_token = $2", [lease.id, lease.token, name]);
   /** Uma espera: devolve o que já se sabe, ou para a execução até haver o que saber. */
   const wait = async <T>(key: string, deadline_seconds: number, known: (q: Query, timedOut: boolean) => Promise<T | undefined>): Promise<T> => {
     use(key);
@@ -153,12 +182,40 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
       use(name);
       const done = await tx((q) => enter(q, name));
       if (done) return done.output;
-      const output = await fn({ operation: `${lease.id}/${name}`, signal: controller.signal });
+      const output = await fn({ signal: controller.signal });
       return tx((q) => save(q, name, output));
+    },
+    async effect(name, request) {
+      use(name);
+      const done = (await tx((q) => enter(q, name, true))) as { output: EffectOutcome } | undefined;
+      if (done) return effects.push(done.output.outcome), done.output;
+      let refused = false;
+      const authorize = async (q: Query, effect: Effect): Promise<void> => request.authorize?.(q, effect).catch((error) => ((refused = true), Promise.reject(error)));
+      const { outcome, effect, in_progress, retryable } = await runEffect(tx, { ...request, authorize, operation: request.operation ?? `${execution.operation_id}/${name}`, ...at() }).catch(async (error) => {
+        // Sem autorização, nada foi gravado nem enviado: não há dúvida a guardar.
+        if (refused) await tx((q) => close(q, name));
+        throw error;
+      });
+      if (in_progress) return stop((q) => deferExecution(q, lease, { until: effect.flight_expires_at!, reason: `${name}: another attempt is still in flight`, ...at() }));
+      const reason = effect.reason ?? "no reason given";
+      if (outcome === "unknown") throw new AutonomyError("outcome_unknown", `${name}: ${reason}`, "same_key", "unknown");
+      if (outcome === "not_applied" && retryable) {
+        await tx((q) => close(q, name));
+        throw new AutonomyError("effect_not_applied", `${name}: ${reason}`, "same_key");
+      }
+      effects.push(outcome);
+      return tx(async (q) => {
+        const output = await save(q, name, outcome === "applied" ? { outcome, receipt: effect.receipt } : { outcome, reason });
+        await close(q, name);
+        return output;
+      });
     },
     async tx(name, fn) {
       use(name);
       return tx(async (q) => {
+        // A árvore antes da linha, como em todo o resto: `fn` pode chamar `spawnChild`, que a tranca, e
+        // quem cancela tranca nesta ordem. Trocada, os dois travam um ao outro.
+        await lockTree(q, lease.id);
         const done = await enter(q, name);
         return done ? done.output : save(q, name, await fn(q));
       });
@@ -174,6 +231,7 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
     defer: (input) => stop((q) => deferExecution(q, lease, { ...input, ...at() })),
     reject: (reason) => stop((q) => rejectExecution(q, lease, { reason, ...at() })),
     finishWithoutEffect: (result) => stop((q) => completeExecution(q, lease, { result, outcome: "not_applied", ...at() })),
+    cancel: (reason, { needs_person = false } = {}) => stop((q) => confirmCancel(q, lease, { reason, needs_person, outcome: effects.includes("applied") ? "applied" : "not_applied", ...at() })),
   };
 
   // Uma batida que falha por causa do banco não derruba o trabalho: a próxima tenta de novo, e a posse
@@ -185,7 +243,7 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
     running.catch(() => undefined);
     const result = await Promise.race([running, leaseGone]);
     if (stopped) return stopped;
-    return (await tx((q) => completeExecution(q, lease, { result, ...at() }))).state;
+    return (await tx((q) => completeExecution(q, lease, { result, outcome: effects.length > 0 && !effects.includes("applied") ? "not_applied" : "applied", ...at() }))).state;
   } catch (error) {
     if (stopped) return stopped;
     if (error instanceof AutonomyError && error.code === "lease_lost") return "lease_lost";

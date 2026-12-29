@@ -7,6 +7,7 @@ export interface Execution {
   organization_id: string;
   kind: string;
   agent: string;
+  agent_version: string | null;
   goal: string;
   input: any;
   state: ExecutionState;
@@ -14,8 +15,11 @@ export interface Execution {
   next_step: string | null;
   run_at: Date | null;
   waiting_for: string | null;
+  /** Efeitos começados por `ctx.effect` e ainda sem desfecho conhecido. */
+  open_effects: string[];
   result: unknown;
   error: string | null;
+  needs_person: boolean;
   attempts: number;
   max_attempts: number;
   max_steps: number;
@@ -28,6 +32,9 @@ export interface Execution {
   correlation_id: string;
   causation_id: string | null;
   hop: number;
+  /** A identidade de que saem as `operation` dos efeitos: o próprio id, ou o da primeira tentativa refeita. */
+  operation_id: string;
+  retry_of: string | null;
   root_id: string;
   parent_id: string | null;
   depth: number;
@@ -65,6 +72,16 @@ interface WithNow {
 
 export const isTerminal = (state: ExecutionState): boolean => state === "completed" || state === "failed" || state === "canceled" || state === "rejected";
 
+/**
+ * O estado a mostrar a outro produto. Aqui `input_required` é qualquer espera; no Protocol, é só quando
+ * QUEM PEDIU precisa responder. Diga em `requester_inputs` os nomes de `waitFor` que são dele: o resto
+ * (pessoa da casa, filhos, nova tentativa) sai como `working`. Com aprovação pendente, mande `approval` junto.
+ */
+export function externalState(execution: Pick<Execution, "state" | "waiting_for" | "started_at">, requester_inputs: string[] = []): ExecutionState {
+  if (execution.state === "input_required") return requester_inputs.some((name) => execution.waiting_for === `input:${name}`) ? "input_required" : "working";
+  return execution.state === "submitted" && execution.started_at !== null ? "working" : execution.state;
+}
+
 const LIVE = "state in ('submitted', 'working', 'input_required')";
 // Quem atravessa organizações é o papel com BYPASSRLS, sem organização na sessão. Com organização na
 // sessão, qualquer papel só alcança as linhas dela.
@@ -91,13 +108,20 @@ export async function lockTree(q: Query, id: string): Promise<void> {
   const { rows } = await q(`select root_id from autonomy.executions where id = $1 and ${REACHABLE}`, [id]);
   if (rows[0]) await q("select pg_advisory_xact_lock(hashtextextended($1::text, 0))", [rows[0].root_id]);
 }
+/** A mesma trava, sem esperar: `false` se outra transação a tem. */
+async function tryLockTree(q: Query, id: string): Promise<boolean> {
+  const { rows } = await q(`select pg_try_advisory_xact_lock(hashtextextended(root_id::text, 0)) as locked from autonomy.executions where id = $1`, [id]);
+  return rows[0]?.locked === true;
+}
 
 export interface NewExecution extends WithNow {
   kind: string;
   agent: string;
+  /** A versão da definição do agente, para a auditoria. Texto livre do produto. */
+  agent_version?: string;
   goal: string;
   input?: unknown;
-  /** O mesmo pedido com a mesma chave devolve a execução que já existe. */
+  /** O mesmo pedido com a mesma chave devolve a execução que já existe, mesmo a que falhou: veja `retryExecution`. */
   dedupe_key?: string;
   run_at?: Date;
   max_attempts?: number;
@@ -118,9 +142,9 @@ export interface RootExecution extends NewExecution {
 async function insertExecution(q: Query, input: NewExecution, root: { correlation_id?: string; causation_id?: string; hop?: number; max_depth?: number }, parent?: Execution): Promise<{ execution: Execution; created: boolean }> {
   const { rows } = await q(
     `insert into autonomy.executions
-       (id, root_id, kind, agent, goal, input, dedupe_key, run_at, max_attempts, max_steps, deadline_at, correlation_id, causation_id, hop,
+       (id, operation_id, agent_version, root_id, kind, agent, goal, input, dedupe_key, run_at, max_attempts, max_steps, deadline_at, correlation_id, causation_id, hop,
         budget_unit, budget_limit, parent_id, depth, max_depth, lineage, created_at, updated_at)
-     select t.id, coalesce($1::uuid, t.id), $2, $3, $4, $5::jsonb, $6, coalesce($7::timestamptz, t.now), $8, $9,
+     select t.id, t.id, $22, coalesce($1::uuid, t.id), $2, $3, $4, $5::jsonb, $6, coalesce($7::timestamptz, t.now), $8, $9,
             least(t.now + make_interval(secs => $10), $11::timestamptz), coalesce($12::uuid, t.id), $13, $14,
             $15, $16, $17, $18, $19, $20, t.now, t.now
        from (select gen_random_uuid() as id, ${NOW(21)} as now) t
@@ -147,6 +171,7 @@ async function insertExecution(q: Query, input: NewExecution, root: { correlatio
       root.max_depth ?? 3,
       parent === undefined ? [] : [...parent.lineage, parent.agent],
       input.now ?? null,
+      input.agent_version ?? null,
     ],
   );
   if (rows[0]) return { execution: toExecution(rows[0]), created: true };
@@ -224,13 +249,16 @@ export function failExecution(q: Query, lease: Lease, input: { error: string; pe
   );
 }
 
+/** Quando voltar: daqui a tantos segundos, ou num instante. */
+export type Delay = { delay_seconds: number } | { until: Date };
+
 /** Ainda não dá para trabalhar (fora do horário, sem saldo no provedor). Não é falha e não gasta tentativa. */
-export function deferExecution(q: Query, lease: Lease, input: { delay_seconds: number; reason: string } & WithNow): Promise<Execution> {
+export function deferExecution(q: Query, lease: Lease, input: { reason: string } & Delay & WithNow): Promise<Execution> {
   return transition(
     q,
     lease,
-    `state = 'submitted', attempts = greatest(attempts - 1, 0), error = $4, run_at = ${NOW(3)} + make_interval(secs => $5)`,
-    [storableText(input.reason), requireInteger("delay_seconds", input.delay_seconds, 1)],
+    `state = 'submitted', attempts = greatest(attempts - 1, 0), error = $4, run_at = coalesce($6::timestamptz, ${NOW(3)} + make_interval(secs => $5))`,
+    [storableText(input.reason), "until" in input ? 0 : requireInteger("delay_seconds", input.delay_seconds, 1), "until" in input ? input.until : null],
     input.now,
   );
 }
@@ -251,9 +279,18 @@ export function rejectExecution(q: Query, lease: Lease, input: { reason: string 
   return transition(q, lease, "state = 'rejected', outcome = 'not_applied', error = $4", [storableText(input.reason)], input.now);
 }
 
-/** Quem trabalhava viu o pedido de cancelamento e parou. */
-export function confirmCancel(q: Query, lease: Lease, input: { outcome?: Outcome } & WithNow = {}): Promise<Execution> {
-  return transition(q, lease, "state = 'canceled', outcome = $4", [input.outcome ?? "unknown"], input.now);
+/**
+ * Quem trabalhava parou: viu o pedido de cancelamento, ou uma regra encerrou (aprovação vencida, teto).
+ * Com `needs_person`, abre pendência na mesma transação: ninguém decidiu aquele fim.
+ */
+export function confirmCancel(q: Query, lease: Lease, input: { outcome?: Outcome; reason?: string; needs_person?: boolean } & WithNow = {}): Promise<Execution> {
+  return transition(
+    q,
+    lease,
+    "state = 'canceled', outcome = $4, error = coalesce($5, error), needs_person = $6",
+    [input.outcome ?? "unknown", input.reason === undefined ? null : storableText(input.reason), input.needs_person ?? false],
+    input.now,
+  );
 }
 
 /**
@@ -278,15 +315,18 @@ export async function cancelExecution(q: Query, id: string, options: WithNow = {
 
 /**
  * Recolhe o que ficou para trás: reserva vencida volta para a fila (ou falha, sem saldo), e o que passou
- * do prazo falha. Rode sempre, e não só na partida do processo.
+ * do prazo falha. Rode sempre, e não só na partida do processo. O que outra transação tem trancado fica
+ * para a volta seguinte: uma conexão pendurada não pode parar a fila das outras organizações.
  */
 export async function sweepExecutions(q: Query, options: { limit?: number } & WithNow = {}): Promise<Execution[]> {
   const now = options.now ?? null;
+  // ponytail: lê todos os ids vencidos; se um dia forem dezenas de milhares de uma vez, pagine por updated_at.
   const overdue = `((state = 'working' and lease_expires_at <= ${NOW(1)}) or (state in ('submitted', 'input_required') and deadline_at <= ${NOW(1)})) and ${REACHABLE}`;
-  const candidates = await q(`select id from autonomy.executions where ${overdue} order by root_id, id limit $2`, [now, options.limit ?? 50]);
+  const candidates = await q(`select id from autonomy.executions where ${overdue} order by updated_at`, [now]);
   const swept: Execution[] = [];
   for (const { id } of candidates.rows) {
-    await lockTree(q, id);
+    if (swept.length >= (options.limit ?? 50)) break;
+    if (!(await tryLockTree(q, id))) continue;
     // A condição é conferida de novo: entre a leitura e a trava, outra varredura pode ter passado.
     const { rows } = await q(
       `update autonomy.executions
@@ -295,7 +335,7 @@ export async function sweepExecutions(q: Query, options: { limit?: number } & Wi
                            else 'submitted' end,
               error = case when deadline_at <= ${NOW(1)} then 'deadline exceeded' else 'worker stopped answering at step ' || next_step end,
               run_at = ${NOW(1)} + case when attempts > 0 then ${BACKOFF} else interval '0' end, updated_at = ${NOW(1)}
-        where id = $2 and ${overdue} returning *`,
+        where id = (select id from autonomy.executions where id = $2 and ${overdue} for update skip locked) returning *`,
       [now, id],
     );
     if (rows[0]) swept.push(toExecution(rows[0]));
@@ -371,4 +411,37 @@ export async function resolvePendingItem(q: Query, input: { id: string; by: stri
     [input.id, requireText("by", input.by), storableText(input.resolution), input.now ?? null],
   );
   return rows[0] ?? null;
+}
+
+/**
+ * Refaz uma execução que falhou, depois de alguém ver a causa. É uma execução nova, porque estado final não
+ * muda, mas continua a antiga: copia os passos já dados e mantém a identidade dos efeitos, então o que foi
+ * aplicado não sai de novo. A espera que venceu sem resposta é refeita. Resolve a pendência com quem
+ * autorizou. Pedir de novo devolve a mesma. Não serve a quem delegou nem a quem foi delegado.
+ */
+export async function retryExecution(q: Query, input: { id: string; by: string; agent_version?: string } & WithNow): Promise<{ execution: Execution; created: boolean }> {
+  requireText("by", input.by);
+  const failed = await getExecution(q, input.id);
+  if (failed === null) throw new AutonomyError("not_found", `execution ${input.id} not found`);
+  if (failed.state !== "failed") throw new AutonomyError("invalid_request", `execution ${input.id} is ${failed.state}, and only a failed one can be retried`);
+  if (failed.parent_id !== null || (await listChildren(q, input.id)).length > 0) throw new AutonomyError("invalid_request", "an execution that took part in a delegation cannot be retried: submit a new one");
+  const { rows } = await q(
+    `insert into autonomy.executions
+       (id, root_id, operation_id, retry_of, organization_id, kind, agent, agent_version, goal, input, open_effects, run_at, max_attempts, max_steps, deadline_at,
+        correlation_id, causation_id, hop, max_depth, budget_unit, budget_limit, created_at, updated_at)
+     select t.id, t.id, e.operation_id, e.id, e.organization_id, e.kind, e.agent, coalesce($2, e.agent_version), e.goal, e.input, e.open_effects, t.now, e.max_attempts, e.max_steps,
+            t.now + (e.deadline_at - e.created_at), e.correlation_id, e.id, e.hop, e.max_depth, e.budget_unit, e.budget_limit, t.now, t.now
+       from autonomy.executions e, (select gen_random_uuid() as id, ${NOW(3)} as now) t where e.id = $1
+     on conflict (organization_id, retry_of) do nothing returning *`,
+    [input.id, input.agent_version ?? null, input.now ?? null],
+  );
+  if (!rows[0]) return { execution: toExecution((await q("select * from autonomy.executions where retry_of = $1", [input.id])).rows[0]), created: false };
+  const execution = toExecution(rows[0]);
+  await q(
+    `insert into autonomy.execution_steps (organization_id, execution_id, name, output, created_at)
+     select organization_id, $2, name, output, created_at from autonomy.execution_steps where execution_id = $1 and not (name like 'input:%' and output->>'answered' = 'false')`,
+    [input.id, execution.id],
+  );
+  await q(`update autonomy.pending_items set resolved_at = ${NOW(4)}, resolved_by = $2, resolution = $3 where execution_id = $1 and resolved_at is null`, [input.id, input.by, `retried as ${execution.id}`, input.now ?? null]);
+  return { execution, created: true };
 }

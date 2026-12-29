@@ -23,6 +23,8 @@ create table autonomy.executions (
   -- `kind` diz que código roda; `agent`, quem responde por ela; `goal`, para quê.
   kind text not null check (kind <> ''),
   agent text not null check (agent <> ''),
+  -- A versão da definição do agente (instrução, modelo, ferramentas), no formato do produto.
+  agent_version text,
   goal text not null check (goal <> ''),
   input jsonb not null default '{}',
   state text not null default 'submitted'
@@ -33,8 +35,12 @@ create table autonomy.executions (
   next_step text default 'start',
   run_at timestamptz,
   waiting_for text,
+  -- Efeitos começados e ainda sem desfecho conhecido: enquanto houver um, ninguém diz que terminou bem.
+  open_effects text[] not null default '{}',
   result jsonb,
   error text,
+  -- Quem encerrou por regra pediu que alguém visse; `failed` abre pendência sempre.
+  needs_person boolean not null default false,
   attempts integer not null default 0 check (attempts >= 0),
   max_attempts integer not null default 3 check (max_attempts > 0),
   max_steps integer not null default 100 check (max_steps > 0),
@@ -48,6 +54,9 @@ create table autonomy.executions (
   correlation_id uuid not null,
   causation_id uuid,
   hop integer not null default 0 check (hop >= 0),
+  -- De onde sai a identidade dos efeitos. Refazer uma execução mantém a da primeira.
+  operation_id uuid not null,
+  retry_of uuid,
   -- EXPERIMENTAL: delegação.
   root_id uuid not null,
   parent_id uuid,
@@ -63,12 +72,14 @@ create table autonomy.executions (
   finished_at timestamptz,
   unique (organization_id, id),
   unique (organization_id, dedupe_key),
+  unique (organization_id, retry_of),
   foreign key (organization_id, parent_id) references autonomy.executions (organization_id, id) on delete cascade,
   constraint live_has_next_step check (state in ('completed', 'failed', 'canceled', 'rejected') or (next_step <> '' and next_step is not null and run_at is not null)),
   constraint working_has_lease check ((state = 'working') = (lease_token is not null and lease_expires_at is not null and run_limit_at is not null)),
   constraint waiting_says_for_what check (state <> 'input_required' or waiting_for is not null),
   constraint terminal_has_end check ((state in ('completed', 'failed', 'canceled', 'rejected')) = (finished_at is not null)),
   constraint completed_knows_outcome check (state <> 'completed' or outcome <> 'unknown'),
+  constraint ended_well_knows_every_effect check (state not in ('completed', 'rejected') or open_effects = '{}'),
   constraint rejected_did_nothing check (state <> 'rejected' or outcome = 'not_applied'),
   constraint within_depth check (depth <= max_depth),
   constraint slice_within_limit check (budget_delegated >= 0 and budget_delegated <= coalesce(budget_limit, 0)),
@@ -90,7 +101,7 @@ create table autonomy.execution_steps (
   foreign key (organization_id, execution_id) references autonomy.executions (organization_id, id) on delete cascade
 );
 
--- O que morreu e precisa de uma pessoa. Uma por execução.
+-- O que parou e precisa de uma pessoa. Uma por execução.
 create table autonomy.pending_items (
   id uuid primary key default gen_random_uuid(),
   organization_id uuid not null,
@@ -106,7 +117,7 @@ create table autonomy.pending_items (
 create index pending_items_open_idx on autonomy.pending_items (organization_id, created_at) where resolved_at is null;
 
 -- As regras que valem por qualquer caminho moram aqui: estado final não muda, pedido de cancelamento
--- impede a volta para a fila, e a reserva acaba junto com o trabalho.
+-- impede a volta para a fila, a reserva acaba junto com o trabalho, e efeito sem desfecho é `unknown`.
 create function autonomy.executions_before_update() returns trigger language plpgsql as $$
 begin
   if old.state in ('completed', 'failed', 'canceled', 'rejected') then
@@ -125,6 +136,9 @@ begin
     new.run_at := null;
     new.waiting_for := null;
     new.finished_at := new.updated_at;
+    if new.open_effects <> '{}' and new.state in ('failed', 'canceled') then
+      new.outcome := 'unknown';
+    end if;
   end if;
   return new;
 end
@@ -132,13 +146,13 @@ $$;
 create trigger executions_before_update before update on autonomy.executions
   for each row execute function autonomy.executions_before_update();
 
--- Na mesma transação do fim: a pendência de quem falhou, o cancelamento dos filhos que ficaram e o
+-- Na mesma transação do fim: a pendência de quem falhou ou pediu uma pessoa, o cancelamento dos filhos que ficaram e o
 -- despertar do pai que esperava o último filho.
 create function autonomy.executions_after_end() returns trigger language plpgsql as $$
 begin
-  if new.state = 'failed' then
+  if new.state = 'failed' or new.needs_person then
     insert into autonomy.pending_items (organization_id, execution_id, reason, created_at)
-    values (new.organization_id, new.id, coalesce(new.error, 'failed'), new.updated_at);
+    values (new.organization_id, new.id, coalesce(new.error, new.state), new.updated_at);
   end if;
 
   update autonomy.executions
