@@ -47,7 +47,7 @@ test("C02 próximo passo", async () => {
   };
   const { id } = await world.order();
   await world.drain();
-  assert.deepEqual(during, ["narracao", "imagem-1", "imagem-2", "imagem-3", "montagem"]);
+  assert.deepEqual(during, ["effect:narracao", "effect:imagem-1", "effect:imagem-2", "effect:imagem-3", "effect:montagem"]);
   const live = await world.rows("select id, next_step, waiting_for, run_at from autonomy.executions where state in ('submitted', 'working', 'input_required')");
   assert.deepEqual(live.map((row) => [row.id, row.next_step, row.waiting_for]), [[id, "input:aprovacao-v1", "input:aprovacao-v1"]]);
   assert.ok(Math.abs(live[0].run_at.getTime() - Date.now() - 24 * HOUR * 1000) < 60_000, "a espera tem prazo");
@@ -72,7 +72,7 @@ test("C04 reinício", async () => {
   assert.equal(running.child.signalCode, "SIGKILL");
   world.provider.onEffect = undefined;
   const before = await world.rows("select execution_id, name, created_at from autonomy.execution_steps order by created_at, name");
-  assert.ok(before.some((step) => step.name === "imagem-1") && !before.some((step) => step.name === "imagem-2"));
+  assert.ok(before.some((step) => step.name === "effect:imagem-1") && !before.some((step) => step.name === "effect:imagem-2"));
 
   for (let turn = 0; turn < 3; turn += 1) {
     await world.drain();

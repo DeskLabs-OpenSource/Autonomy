@@ -113,8 +113,12 @@ terminar como concluída enquanto houver dúvida.
 | `ctx.cancel(motivo, { needs_person: true })`: uma regra encerrou (prazo, teto) | `canceled` | sim |
 | lançar `AutonomyError` com `retry: "never"`, ou esgotar as tentativas | `failed` | sim |
 
-**Refazer o que falhou.** `retryExecution(q, { id, by })` cria uma execução que continua a antiga: aproveita os
-passos dados e mantém a identidade dos efeitos, então o que já saiu não sai de novo. Submeter outra com
+**Refazer o que parou com pendência.** `retryExecution(q, { id, by })` aceita a que falhou e a que
+`ctx.cancel` encerrou com `needs_person`, e cria uma execução que continua a antiga: aproveita os passos dados
+e mantém a identidade dos efeitos, então o que já saiu não sai de novo. São refeitos só o efeito recusado
+(`not_applied`) e a espera que venceu sem resposta. Todo o resto vale como foi gravado, até uma resposta
+negativa. Se um passo cria um pedido com prazo (uma aprovação), ponha `ctx.execution.id` no nome dele, para a
+refeita pedir outro em vez de esperar pelo vencido. Submeter outra execução com
 chave nova **repete** os efeitos. Se isso puder acontecer no seu produto, dê a `ctx.effect` uma `operation` do
 negócio (`pedido-123/cobrar`).
 

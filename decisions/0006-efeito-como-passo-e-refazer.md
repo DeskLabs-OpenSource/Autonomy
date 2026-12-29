@@ -21,7 +21,9 @@ não havia como refazer uma execução que falhou sem repetir os efeitos dela.
 - `authorize` roda na transação que grava a chave, para gastar a aprovação ali. Gastá-la num `ctx.tx` anterior
   também serve: o passo é durável, e a retomada não o repete.
 - Refazer (`retryExecution`) cria outra execução, com os passos copiados e a mesma `operation_id`. O estado
-  final da antiga não muda.
+  final da antiga não muda. Vale para `failed` e para `canceled` com `needs_person`. Efeito recusado e espera
+  vencida não são copiados: copiar a recusa faria a refeita falhar sem enviar nada. Por isso o passo de efeito
+  é gravado como `effect:<nome>`, assim como a espera é `input:<nome>`.
 - O fim por regra é `canceled`, com pendência quando ninguém decidiu. `failed` fica para defeito.
 
 ## Alternativas descartadas

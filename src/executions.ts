@@ -414,17 +414,18 @@ export async function resolvePendingItem(q: Query, input: { id: string; by: stri
 }
 
 /**
- * Refaz uma execução que falhou, depois de alguém ver a causa. É uma execução nova, porque estado final não
- * muda, mas continua a antiga: copia os passos já dados e mantém a identidade dos efeitos, então o que foi
- * aplicado não sai de novo. A espera que venceu sem resposta é refeita. Resolve a pendência com quem
- * autorizou. Pedir de novo devolve a mesma. Não serve a quem delegou nem a quem foi delegado.
+ * Refaz uma execução que falhou, ou que uma regra encerrou com pendência (`needs_person`), depois de alguém ver
+ * a causa. É uma execução nova, porque estado final não muda, mas continua a antiga: copia os passos já dados e
+ * mantém a identidade dos efeitos, então o que foi aplicado não sai de novo. A espera que venceu sem resposta e
+ * o efeito de `ctx.effect` que foi recusado (`not_applied`) não são copiados: são refeitos. Resolve a pendência
+ * com quem autorizou. Pedir de novo devolve a mesma. Não serve a quem delegou nem a quem foi delegado.
  */
 export async function retryExecution(q: Query, input: { id: string; by: string; agent_version?: string } & WithNow): Promise<{ execution: Execution; created: boolean }> {
   requireText("by", input.by);
-  const failed = await getExecution(q, input.id);
-  if (failed === null) throw new AutonomyError("not_found", `execution ${input.id} not found`);
-  if (failed.state !== "failed") throw new AutonomyError("invalid_request", `execution ${input.id} is ${failed.state}, and only a failed one can be retried`);
-  if (failed.parent_id !== null || (await listChildren(q, input.id)).length > 0) throw new AutonomyError("invalid_request", "an execution that took part in a delegation cannot be retried: submit a new one");
+  const ended = await getExecution(q, input.id);
+  if (ended === null) throw new AutonomyError("not_found", `execution ${input.id} not found`);
+  if (ended.state !== "failed" && !(ended.state === "canceled" && ended.needs_person)) throw new AutonomyError("invalid_request", `execution ${input.id} is ${ended.state}, and only one that failed or was canceled with needs_person can be retried`);
+  if (ended.parent_id !== null || (await listChildren(q, input.id)).length > 0) throw new AutonomyError("invalid_request", "an execution that took part in a delegation cannot be retried: submit a new one");
   const { rows } = await q(
     `insert into autonomy.executions
        (id, root_id, operation_id, retry_of, organization_id, kind, agent, agent_version, goal, input, open_effects, run_at, max_attempts, max_steps, deadline_at,
@@ -439,7 +440,8 @@ export async function retryExecution(q: Query, input: { id: string; by: string; 
   const execution = toExecution(rows[0]);
   await q(
     `insert into autonomy.execution_steps (organization_id, execution_id, name, output, created_at)
-     select organization_id, $2, name, output, created_at from autonomy.execution_steps where execution_id = $1 and not (name like 'input:%' and output->>'answered' = 'false')`,
+     select organization_id, $2, name, output, created_at from autonomy.execution_steps where execution_id = $1 and not (name like 'input:%' and output->>'answered' = 'false')
+        and not (name like 'effect:%' and output->>'outcome' = 'not_applied')`,
     [input.id, execution.id],
   );
   await q(`update autonomy.pending_items set resolved_at = ${NOW(4)}, resolved_by = $2, resolution = $3 where execution_id = $1 and resolved_at is null`, [input.id, input.by, `retried as ${execution.id}`, input.now ?? null]);

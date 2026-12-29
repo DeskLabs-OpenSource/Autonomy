@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
 import { beginEffect, listUnknownEffects, resolveEffect, type SendResult } from "../src/effects.ts";
-import { claimExecution, getExecution, listPendingItems, retryExecution, submitExecution, type Execution, type RootExecution } from "../src/executions.ts";
+import { claimExecution, getExecution, listPendingItems, provideInput, retryExecution, submitExecution, type Execution, type RootExecution } from "../src/executions.ts";
 import type { Transact } from "../src/shared.ts";
 import { workOnce, type Handler } from "../src/worker.ts";
 import { createTestDb, newOrganization, seconds, type TestDb } from "./db.ts";
@@ -102,4 +102,47 @@ test("refazer a que falhou não cobra de novo, e aproveita o que a pessoa confer
   await org((q) => retryExecution(q, { id, by: "pessoa:1", now: T0 }));
   assert.equal(await work(handler), "completed");
   assert.deepEqual([sent, facts], [["cobrar", "avisar"], ["n-1"]]);
+});
+
+test("refazer envia de novo o efeito recusado, e só ele", async () => {
+  const id = await submit({ max_attempts: 1 });
+  const sent: string[] = [];
+  let fixed = false;
+  const handler: Handler = async (ctx) => {
+    await ctx.effect("cobrar", { body: 1, send: async () => (sent.push("cobrar"), { outcome: "applied" }) });
+    // Um passo comum pode ter a mesma forma de uma recusa: ele não é efeito, e não roda de novo.
+    await ctx.tx("anotar", async () => (sent.push("anotar"), { outcome: "not_applied", reason: "nada a anotar" }));
+    const done = await ctx.effect("avisar", { body: 1, send: async () => (sent.push("avisar"), fixed ? { outcome: "applied" } : { outcome: "not_applied", reason: "número inválido" }) });
+    if (done.outcome === "not_applied") throw new Error(done.reason);
+  };
+  assert.equal(await work(handler), "failed");
+  fixed = true;
+  await org((q) => retryExecution(q, { id, by: "pessoa:1", now: T0 }));
+  assert.equal(await work(handler), "completed");
+  assert.deepEqual(sent, ["cobrar", "anotar", "avisar", "avisar"]);
+});
+
+test("refazer o que uma regra encerrou com pendência pergunta de novo e não repete o efeito aplicado", async () => {
+  const id = await submit();
+  const sent: string[] = [];
+  const handler: Handler = async (ctx) => {
+    await ctx.effect("cobrar", { body: 1, send: async () => (sent.push("cobrar"), { outcome: "applied" }) });
+    // Com o id no nome, a refeita pede de novo em vez de esperar pelo pedido que venceu.
+    await ctx.tx(`pedir/${ctx.execution.id}`, async () => sent.push("pedir"));
+    const answer = await ctx.waitFor("ok", { deadline_seconds: 60 });
+    if (!answer.answered) return ctx.cancel("ninguém respondeu", { needs_person: true });
+    return answer.value;
+  };
+  assert.equal(await work(handler), "input_required");
+  assert.equal(await work(handler, 61), "canceled");
+  const { execution } = await org((q) => retryExecution(q, { id, by: "pessoa:1", now: seconds(T0, 61) }));
+  assert.equal((await org((q) => listPendingItems(q))).length, 0);
+  assert.equal(await work(handler, 61), "input_required");
+  await org((q) => provideInput(q, { execution_id: execution.id, name: "ok", value: "sim", now: seconds(T0, 62) }));
+  assert.equal(await work(handler, 62), "completed");
+  assert.deepEqual([sent, (await get(id)).state], [["cobrar", "pedir", "pedir"], "canceled"]);
+
+  const denied = await submit();
+  assert.equal(await work((ctx) => ctx.cancel("a pessoa negou")), "canceled");
+  await assert.rejects(org((q) => retryExecution(q, { id: denied, by: "pessoa:1" })), { code: "invalid_request" }, "uma pessoa decidiu: não se refaz");
 });

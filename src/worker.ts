@@ -132,15 +132,15 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
   const saved = async (q: Query, name: string): Promise<{ output: any } | undefined> =>
     (await q("select output from autonomy.execution_steps where execution_id = $1 and name = $2", [lease.id, name])).rows[0];
 
-  /** Renova a posse, confere cancelamento e teto de passos, e deixa escrito que passo é este, e se é um efeito. */
-  const enter = async (q: Query, name: string, opens = false): Promise<{ output: any } | undefined> => {
+  /** Renova a posse, confere cancelamento e teto de passos, e deixa escrito que passo é este, e que efeito ele abre. */
+  const enter = async (q: Query, name: string, opens: string | null = null): Promise<{ output: any } | undefined> => {
     await beat(q);
     const done = await saved(q, name);
     if (done) return done;
     const { rows } = await q("select count(*)::int as steps from autonomy.execution_steps where execution_id = $1", [lease.id]);
     if (rows[0].steps >= execution.max_steps) throw new AutonomyError("step_limit_exceeded", `execution ${lease.id} reached ${execution.max_steps} steps`);
     await q(
-      "update autonomy.executions set next_step = $3, open_effects = case when $4 then array_append(array_remove(open_effects, $3), $3) else open_effects end where id = $1 and lease_token = $2",
+      "update autonomy.executions set next_step = $3, open_effects = case when $4::text is not null then array_append(array_remove(open_effects, $4), $4) else open_effects end where id = $1 and lease_token = $2",
       [lease.id, lease.token, name, opens],
     );
     return undefined;
@@ -187,7 +187,9 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
     },
     async effect(name, request) {
       use(name);
-      const done = (await tx((q) => enter(q, name, true))) as { output: EffectOutcome } | undefined;
+      // O prefixo diz a `retryExecution` que passo é efeito: a recusa de um efeito não é aproveitada.
+      const key = `effect:${name}`;
+      const done = (await tx((q) => enter(q, key, name))) as { output: EffectOutcome } | undefined;
       if (done) return effects.push(done.output.outcome), done.output;
       let refused = false;
       const authorize = async (q: Query, effect: Effect): Promise<void> => request.authorize?.(q, effect).catch((error) => ((refused = true), Promise.reject(error)));
@@ -205,7 +207,7 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
       }
       effects.push(outcome);
       return tx(async (q) => {
-        const output = await save(q, name, outcome === "applied" ? { outcome, receipt: effect.receipt } : { outcome, reason });
+        const output = await save(q, key, outcome === "applied" ? { outcome, receipt: effect.receipt } : { outcome, reason });
         await close(q, name);
         return output;
       });
