@@ -280,13 +280,18 @@ export async function runEffect(tx: Transact, request: RunEffectRequest): Promis
     // Repete com a MESMA chave mesmo quando a ausência está provada: a prova vale até o instante da
     // consulta, e a primeira chamada ainda pode chegar. Só com o prazo dela vencido a dúvida acaba.
     const over = checked.absence_is_proof && effect.expires_at !== null && effect.expires_at <= effect.updated_at;
-    await tx((q) =>
+    // Só envia quem ainda tem a vez, e com a reserva inteira: a conferência pode ter demorado mais que ela.
+    const kept = await tx((q) =>
       q(
-        `update autonomy.effects set attempts = attempts + 1, in_doubt = not $2,
-                expires_at = case when $3 and expires_at is not null then greatest(expires_at, flight_expires_at) end
-          where id = $1 and flight_token = $4`,
-        [effect.id, over, request.expiry_honored ?? false, token],
+        `update autonomy.effects e
+            set attempts = attempts + 1, in_doubt = not $2, flight_expires_at = t.now + make_interval(secs => $5),
+                expires_at = case when $3 and expires_at is not null then greatest(expires_at, t.now + make_interval(secs => $5)) end
+           from (select coalesce($6::timestamptz, clock_timestamp()) as now) t
+          where e.id = $1 and flight_token = $4 returning flight_expires_at`,
+        [effect.id, over, request.expiry_honored ?? false, token, request.flight_seconds ?? DEFAULT_FLIGHT_SECONDS, request.now ?? null],
       ));
+    if (!kept.rows[0]) return settle({ outcome: "unknown", reason: "another attempt took over during the check" }, "query");
+    attempt.expires_at = kept.rows[0].flight_expires_at;
     attempt.attempt += 1;
   }
 

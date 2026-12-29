@@ -323,3 +323,31 @@ test("a mesma operação em duas organizações são duas, e uma não vê a outr
   assert.equal(other.calls.length, 2);
   assert.equal((await b((q) => q("select * from autonomy.effects"))).rows.length, 1);
 });
+
+test("conferência mais longa que a reserva: quem perdeu a vez não envia", async () => {
+  const org = db.forOrganization(newOrganization());
+  await runEffect(org, { operation: "lenta", body: 1, now: T0, send: () => Promise.reject(new Error("timeout")) });
+  const keys: string[] = [];
+  const send = async ({ idempotency_key }: { idempotency_key: string }): Promise<SendResult> => (keys.push(idempotency_key), { outcome: "applied", receipt: "r" });
+  const slow = await runEffect(org, {
+    operation: "lenta", body: 1, now: seconds(T0, 1), send,
+    check: async () => {
+      // Enquanto esta conferência demora, a reserva vence, uma pessoa diz que nada foi feito e outro trabalhador envia com chave nova.
+      await org((q) => resolveEffect(q, { operation: "lenta", outcome: "not_applied", by: "pessoa:1", reason: "conferi", now: seconds(T0, 200) }));
+      await runEffect(org, { operation: "lenta", body: 1, now: seconds(T0, 201), send });
+      return { found: false, absence_is_proof: true };
+    },
+  });
+  assert.equal(keys.length, 1, `o efeito saiu ${keys.length} vezes, com ${new Set(keys).size} chaves`);
+  assert.equal(slow.outcome, "applied");
+});
+
+test("a repetição sai com a reserva inteira, mesmo depois de conferência demorada", async () => {
+  const org = db.forOrganization(newOrganization());
+  await runEffect(org, { operation: "folga", body: 1, flight_seconds: 1, send: () => Promise.reject(new Error("timeout")) });
+  await runEffect(org, {
+    operation: "folga", body: 1, flight_seconds: 1,
+    check: async () => (await new Promise((done) => setTimeout(done, 700)), { found: false, absence_is_proof: true }),
+    send: async ({ expires_at }) => (assert.ok(expires_at.getTime() - Date.now() > 600, "a chamada saiu com a reserva no fim"), { outcome: "applied" }),
+  }).then((one) => assert.equal(one.outcome, "applied", one.effect.reason ?? ""));
+});

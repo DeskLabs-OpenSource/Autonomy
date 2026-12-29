@@ -29,7 +29,7 @@ const CASES: Sabotage[] = [
   { file: "src/effects.ts", find: "unresolved: unknown.filter((row) => row !== same)", replace: "unresolved: unknown.filter(() => false)", test: "effects", falls: "texto refeito na incerteza" },
   { file: "src/effects.ts", find: "case when $3 = 'not_applied' and in_doubt and not $8 then", replace: "case when $3 = 'not_applied' and false and not $8 then", test: "effects", falls: "resposta perdida e depois recusa" },
   { file: "src/effects.ts", find: "effect.expires_at !== null && effect.expires_at <= effect.updated_at", replace: "true", test: "effects", falls: "a recusa encerra a dúvida se" },
-  { file: "src/effects.ts", find: "greatest(expires_at, flight_expires_at) end", replace: "expires_at end", test: "effects", falls: "a recusa encerra a dúvida se" },
+  { file: "src/effects.ts", find: "greatest(expires_at, t.now + make_interval(secs => $5)) end", replace: "expires_at end", test: "effects", falls: "a recusa encerra a dúvida se" },
   { file: "src/effects.ts", find: "idempotency_key = $9, body_hash = $10,", replace: "body_hash = $10,", test: "effects", falls: "a pessoa disse que não" },
   { file: "src/effects.ts", find: 'if (one.action === "done") await recordFact(q, one.effect);', replace: "", test: "effects", falls: "aplicado por uma pessoa" },
   { file: "src/effects.ts", find: 'one.action === "send" && one.new_body', replace: 'one.action === "send"', test: "effects", falls: "autorizar entra na transação" },
@@ -95,6 +95,7 @@ const CASES: Sabotage[] = [
   { file: "src/budget.ts", find: "const used = slice.spent + slice.reserved;", replace: "const used = slice.spent;", test: "budget", falls: "a parte do filho sai" },
   // events
   { file: "sql/events.sql", find: "grant select, insert on autonomy.events to autonomy_app;", replace: "grant all on autonomy.events to autonomy_app;", test: "events", falls: "a aplicação não altera nem apaga" },
+  { file: "src/effects.ts", find: "if (!kept.rows[0]) return", replace: "if (false) return", test: "effects", falls: "conferência mais longa que a reserva" },
   { file: "src/worker.ts", find: "      use(key);\n      const done", replace: "      const done", test: "effect-step", falls: "um passo com o nome interno de um efeito" },
   { file: "src/shared.ts", find: "if (hop > max)", replace: "if (false)", test: "events", falls: "acima do teto de saltos" },
 ];
