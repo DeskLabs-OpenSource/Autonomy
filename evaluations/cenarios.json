@@ -1,0 +1,522 @@
+[
+  {
+    "id": "C01",
+    "nome": "autonomia básica",
+    "camada": "autonomy",
+    "condicao_inicial": "Pedido novo, com orçamento e sem ninguém acompanhando",
+    "acao": "A fila é trabalhada até parar; a pessoa só responde à aprovação",
+    "evidencia": "Execuções por agente, conteúdo do pedido de aprovação e linha em estudio.deliveries",
+    "criterio": "Os quatro agentes concluem, e a entrega é igual ao que foi mostrado à pessoa",
+    "mecanismo": "Gatilho executions_after_end: o último filho a terminar acorda quem delegou",
+    "sabotagem": [
+      {
+        "arquivo": "sql/executions.sql",
+        "trecho": "p.waiting_for like 'children:%'",
+        "troca": "p.waiting_for like 'nunca:%'"
+      }
+    ]
+  },
+  {
+    "id": "C02",
+    "nome": "próximo passo",
+    "camada": "autonomy",
+    "condicao_inicial": "Pedido em andamento",
+    "acao": "O passo gravado é lido durante cada chamada ao provedor e na parada",
+    "evidencia": "Coluna next_step, waiting_for e run_at",
+    "criterio": "O passo gravado é o que está rodando; toda execução viva tem próximo passo e instante, e o banco recusa a que não tem",
+    "mecanismo": "worker.ts grava next_step antes de rodar o passo; restrição live_has_next_step",
+    "sabotagem": [
+      {
+        "arquivo": "src/worker.ts",
+        "trecho": "\"update autonomy.executions set next_step = $3 where",
+        "troca": "\"update autonomy.executions set next_step = coalesce(next_step, $3) where"
+      }
+    ]
+  },
+  {
+    "id": "C03",
+    "nome": "encerramento explícito",
+    "camada": "autonomy",
+    "condicao_inicial": "Pedido aprovado e entregue",
+    "acao": "Tenta-se reabrir a execução encerrada",
+    "evidencia": "Estado, desfecho, finished_at e resultado de cada execução; erro do banco",
+    "criterio": "Todas terminam com desfecho conhecido, e a reabertura é recusada",
+    "mecanismo": "Gatilho executions_before_update: estado final não muda",
+    "sabotagem": [
+      {
+        "arquivo": "sql/executions.sql",
+        "trecho": "if old.state in ('completed', 'failed', 'canceled', 'rejected') then\n    raise",
+        "troca": "if false then\n    raise"
+      }
+    ]
+  },
+  {
+    "id": "C04",
+    "nome": "reinício",
+    "camada": "autonomy",
+    "condicao_inicial": "Processo do estúdio gerando a segunda imagem",
+    "acao": "SIGKILL no processo depois do efeito e antes da resposta; outro trabalhador continua",
+    "evidencia": "Passos com data de antes da morte, tentativas e pedidos recebidos pelo provedor",
+    "criterio": "O trabalho chega à aprovação na segunda tentativa, nenhum passo pronto é refeito e nenhuma mídia é pedida duas vezes",
+    "mecanismo": "worker.ts relê os passos gravados; effects consulta antes de repetir",
+    "sabotagem": [
+      {
+        "arquivo": "src/worker.ts",
+        "trecho": "    if (done) return done;\n    const { rows }",
+        "troca": "    const { rows }"
+      }
+    ]
+  },
+  {
+    "id": "C05",
+    "nome": "evento duplicado",
+    "camada": "protocol",
+    "condicao_inicial": "Vínculo ativo",
+    "acao": "O mesmo evento assinado chega três vezes, duas ao mesmo tempo",
+    "evidencia": "Status HTTP e execuções criadas",
+    "criterio": "Todas recebem 2xx, e há uma reação",
+    "mecanismo": "recordEvent: source e id entram uma vez, e só quem gravou reage",
+    "sabotagem": [
+      {
+        "arquivo": "src/events.ts",
+        "trecho": "recorded: false };",
+        "troca": "recorded: true };"
+      }
+    ]
+  },
+  {
+    "id": "C06",
+    "nome": "comando duplicado",
+    "camada": "protocol",
+    "condicao_inicial": "Vínculo ativo",
+    "acao": "A mesma ação chega três vezes com a mesma chave, duas ao mesmo tempo; o mesmo pedido é feito duas vezes",
+    "evidencia": "Publicações no banco do Mural, recibos e execuções",
+    "criterio": "Uma publicação, um receipt_id e deduplicated nas repetições; uma execução para o pedido",
+    "mecanismo": "Recibo por vínculo e chave, consultado antes de qualquer pré-condição; dedupe_key na execução",
+    "sabotagem": [
+      {
+        "arquivo": "examples/estudio-audiovisual/mural/mural.ts",
+        "trecho": "      if (known) return known;\n",
+        "troca": ""
+      },
+      {
+        "arquivo": "examples/estudio-audiovisual/mural/mural.ts",
+        "trecho": "      if (!reserved.rows[0]) return (await kept())!;\n",
+        "troca": ""
+      }
+    ]
+  },
+  {
+    "id": "C07",
+    "nome": "resposta perdida após efeito",
+    "camada": "protocol",
+    "condicao_inicial": "Rede que perde a resposta da ação e a da primeira consulta",
+    "acao": "O estúdio publica no Mural",
+    "evidencia": "Desfecho da execução e do efeito, chamadas na rede e publicações no Mural",
+    "criterio": "Fica unknown enquanto não se sabe, vira applied por consulta, e a ação é enviada uma vez só",
+    "mecanismo": "Erro depois do envio é unknown; runEffect consulta o recibo antes de repetir",
+    "sabotagem": [
+      {
+        "arquivo": "examples/estudio-audiovisual/estudio/agents.ts",
+        "trecho": "return { outcome: \"unknown\", reason: `outcome_unknown",
+        "troca": "return { outcome: \"not_applied\", reason: `outcome_unknown"
+      }
+    ]
+  },
+  {
+    "id": "C08",
+    "nome": "indisponibilidade temporária",
+    "camada": "autonomy",
+    "condicao_inicial": "Provedor responde 503 aos dois primeiros pedidos",
+    "acao": "A fila é trabalhada, o tempo passa e ela é trabalhada de novo",
+    "evidencia": "Estado, tentativa, erro e run_at; mídias geradas; pendências",
+    "criterio": "As partes voltam à fila com espera, terminam depois e não abrem pendência",
+    "mecanismo": "failExecution com saldo devolve à fila com espera crescente",
+    "sabotagem": [
+      {
+        "arquivo": "src/executions.ts",
+        "trecho": "then 'failed' else 'submitted' end, error = $4, outcome",
+        "troca": "then 'failed' else 'failed' end, error = $4, outcome"
+      }
+    ]
+  },
+  {
+    "id": "C09",
+    "nome": "falha definitiva",
+    "camada": "autonomy",
+    "condicao_inicial": "Provedor recusa a primeira imagem de vez",
+    "acao": "A fila é trabalhada, e uma hora depois de novo",
+    "evidencia": "Estado, tentativas, pendências, reserva de orçamento e pedidos ao provedor",
+    "criterio": "Falha na primeira tentativa, pendência com o motivo para a parte e para o pedido, reserva devolvida e nenhum pedido a mais",
+    "mecanismo": "AutonomyError com retry never; gatilho grava a pendência na transação da falha",
+    "sabotagem": [
+      {
+        "arquivo": "sql/executions.sql",
+        "trecho": "    insert into autonomy.pending_items (organization_id, execution_id, reason, created_at)\n    values (new.organization_id, new.id, coalesce(new.error, 'failed'), new.updated_at);",
+        "troca": "    null;"
+      }
+    ]
+  },
+  {
+    "id": "C10",
+    "nome": "recuperação de tarefa",
+    "camada": "autonomy",
+    "condicao_inicial": "Um trabalhador pegou a tarefa e sumiu sem morrer",
+    "acao": "A reserva vence, outro trabalhador assume, e o sumido tenta gravar no meio",
+    "evidencia": "Erro devolvido ao sumido, tentativas e resultado final",
+    "criterio": "O sumido recebe lease_lost, e o resultado é o de quem assumiu",
+    "mecanismo": "Reserva com prazo e token conferido em toda escrita final",
+    "sabotagem": [
+      {
+        "arquivo": "src/executions.ts",
+        "trecho": "${set} where id = $1 and lease_token = $2 returning *",
+        "troca": "${set} where id = $1 and $2::uuid is not null returning *"
+      }
+    ]
+  },
+  {
+    "id": "C11",
+    "nome": "tentativas com limite",
+    "camada": "autonomy",
+    "condicao_inicial": "Provedor sempre indisponível",
+    "acao": "A fila é trabalhada dez vezes, com um minuto entre elas",
+    "evidencia": "Pedidos recebidos pelo provedor, estados e pendências",
+    "criterio": "Três tentativas por parte, depois failed com pendência",
+    "mecanismo": "A tentativa conta na reserva; sem saldo, failExecution encerra",
+    "sabotagem": [
+      {
+        "arquivo": "src/executions.ts",
+        "trecho": "case when $5 or attempts >= max_attempts then",
+        "troca": "case when $5 then"
+      }
+    ]
+  },
+  {
+    "id": "C12",
+    "nome": "orçamento",
+    "camada": "autonomy",
+    "condicao_inicial": "Provedor cobra acima da tabela; em outro pedido, o orçamento não cobre o plano",
+    "acao": "A fila é trabalhada",
+    "evidencia": "Pedidos ao provedor, gasto registrado e motivo da parada",
+    "criterio": "O que não cabe não é pedido, e o gasto real fica registrado",
+    "mecanismo": "reserveBudget antes do efeito e settleBudget com o valor real",
+    "sabotagem": [
+      {
+        "arquivo": "src/budget.ts",
+        "trecho": "if (input.amount > budget.available) return",
+        "troca": "if (false) return"
+      }
+    ]
+  },
+  {
+    "id": "C13",
+    "nome": "autoridade",
+    "camada": "produto",
+    "condicao_inicial": "Aprovação pendente; no Mural, vínculo sem permissão de publicar",
+    "acao": "Decidem uma pessoa sem permissão e o próprio agente; a ação chega dizendo que já foi aprovada",
+    "evidencia": "Erros devolvidos, aprovação ainda pendente e publicações no Mural",
+    "criterio": "Nenhuma das duas decisões vale, e o Mural responde forbidden sem publicar",
+    "mecanismo": "Lista de quem aprova; quem pede não aprova; capacidade concedida ao vínculo conferida por quem executa",
+    "sabotagem": [
+      {
+        "arquivo": "examples/estudio-audiovisual/mural/mural.ts",
+        "trecho": "if (!link.granted.includes(\"posts.publish\")) return",
+        "troca": "if (false) return"
+      }
+    ]
+  },
+  {
+    "id": "C14",
+    "nome": "aprovação",
+    "camada": "autonomy",
+    "condicao_inicial": "Conteúdo aprovado que muda antes da entrega; depois, um pedido sem alteração",
+    "acao": "A fila é trabalhada nos dois casos, e tenta-se gastar a aprovação de novo",
+    "evidencia": "Entregas, motivo da recusa, conteúdo aprovado e consumed_at",
+    "criterio": "Sem aprovação ou com um valor diferente não há entrega; o aprovado é entregue igual, uma vez",
+    "mecanismo": "consumeApproval confere o hash do conteúdo na transação da entrega",
+    "sabotagem": [
+      {
+        "arquivo": "src/approvals.ts",
+        "trecho": "and content_hash = $2 and state = 'approved'",
+        "troca": "and $2::text is not null and state = 'approved'"
+      }
+    ]
+  },
+  {
+    "id": "C15",
+    "nome": "aprovação expirada",
+    "camada": "autonomy",
+    "condicao_inicial": "Aprovação pendente há mais de 24 horas",
+    "acao": "A pessoa aprova tarde, e a fila é trabalhada",
+    "evidencia": "Resposta à decisão, estado do pedido, entregas e pendências",
+    "criterio": "A decisão tardia é recusada, nada é entregue, e o pedido termina com pendência",
+    "mecanismo": "O prazo é conferido no ato da decisão; espera vencida volta sem resposta, e isso é não",
+    "sabotagem": [
+      {
+        "arquivo": "src/approvals.ts",
+        "trecho": "state = 'pending' and expires_at > ${NOW(6)}",
+        "troca": "state = 'pending' and ${NOW(6)} is not null"
+      }
+    ]
+  },
+  {
+    "id": "C16",
+    "nome": "aprovação recusada",
+    "camada": "produto",
+    "condicao_inicial": "Aprovação pendente",
+    "acao": "A pessoa nega sem pedir outra versão e depois tenta aprovar",
+    "evidencia": "Estado, desfecho e resultado do pedido; entregas",
+    "criterio": "O pedido termina em not_applied, nada é entregue, e a decisão não muda",
+    "mecanismo": "O agente encerra com finishWithoutEffect; consumeApproval também recusaria",
+    "sabotagem": [
+      {
+        "arquivo": "examples/estudio-audiovisual/estudio/agents.ts",
+        "trecho": "if (reply.value.decision === \"denied\") {",
+        "troca": "if (false) {"
+      }
+    ]
+  },
+  {
+    "id": "C17",
+    "nome": "retomada após decisão",
+    "camada": "autonomy",
+    "condicao_inicial": "Pedido à espera e nenhum trabalhador no ar",
+    "acao": "A pessoa aprova, e só depois outro processo sobe",
+    "evidencia": "Estado do pedido, passos anteriores e pedidos ao provedor",
+    "criterio": "O novo processo entrega sem refazer passo nem esperar o prazo",
+    "mecanismo": "provideInput guarda a resposta e devolve a execução à fila na mesma transação",
+    "sabotagem": [
+      {
+        "arquivo": "src/executions.ts",
+        "trecho": "where id = $1 and state = 'input_required' and waiting_for = $2`",
+        "troca": "where id = $1 and state = 'input_required' and waiting_for = $2 and false`"
+      }
+    ]
+  },
+  {
+    "id": "C18",
+    "nome": "cancelamento",
+    "camada": "autonomy",
+    "condicao_inicial": "Agente gerando a primeira de três imagens",
+    "acao": "A pessoa cancela o pedido",
+    "evidencia": "Pedidos ao provedor, estados e entregas",
+    "criterio": "Nenhuma imagem a mais é pedida, nada fica vivo e nada é entregue",
+    "mecanismo": "cancelExecution desce pela árvore; o passo seguinte vê o pedido e para",
+    "sabotagem": [
+      {
+        "arquivo": "src/worker.ts",
+        "trecho": "if (alive.cancel_requested) throw askCancel();",
+        "troca": ""
+      }
+    ]
+  },
+  {
+    "id": "C19",
+    "nome": "delegação",
+    "camada": "autonomy",
+    "condicao_inicial": "Pedido novo",
+    "acao": "A direção delega narrativa, recursos visuais e edição",
+    "evidencia": "Execuções filhas, orçamento e conteúdo entregue",
+    "criterio": "Cada parte tem objetivo, fatia, causa e a correlação do pedido, e o resultado dela está na entrega",
+    "mecanismo": "spawnChild (EXPERIMENTAL), com openSlice e closeSlice",
+    "sabotagem": [
+      {
+        "arquivo": "src/executions.ts",
+        "trecho": "{ correlation_id: parent.correlation_id, causation_id: parent.id,",
+        "troca": "{ causation_id: parent.id,"
+      }
+    ]
+  },
+  {
+    "id": "C20",
+    "nome": "limite de delegações",
+    "camada": "autonomy",
+    "condicao_inicial": "Agentes que sempre delegam ao seguinte",
+    "acao": "A cadeia roda até parar",
+    "evidencia": "Execuções criadas e erro da última",
+    "criterio": "A quarta delegação em profundidade é recusada na primeira tentativa",
+    "mecanismo": "max_depth no código e na restrição within_depth",
+    "sabotagem": [
+      {
+        "arquivo": "src/executions.ts",
+        "trecho": "if (parent.depth + 1 > parent.max_depth)",
+        "troca": "if (false)"
+      },
+      {
+        "arquivo": "sql/executions.sql",
+        "trecho": "check (depth <= max_depth)",
+        "troca": "check (true)"
+      }
+    ]
+  },
+  {
+    "id": "C21",
+    "nome": "ciclos",
+    "camada": "autonomy",
+    "condicao_inicial": "Agente b recebe trabalho de a; vínculo ativo com o Mural",
+    "acao": "b delega de volta a a; uma ação chega ao Mural com hop acima do teto",
+    "evidencia": "Execuções criadas, erro e publicações",
+    "criterio": "A volta é recusada antes de criar execução, e o Mural responde hop_limit_exceeded",
+    "mecanismo": "Linha de delegação conferida em spawnChild; teto de hop em quem recebe",
+    "sabotagem": [
+      {
+        "arquivo": "src/executions.ts",
+        "trecho": "input.agent === parent.agent || parent.lineage.includes(input.agent)",
+        "troca": "false"
+      }
+    ]
+  },
+  {
+    "id": "C22",
+    "nome": "isolamento entre organizações",
+    "camada": "autonomy",
+    "condicao_inicial": "Uma organização com pedido entregue e publicado",
+    "acao": "Outra organização lê, tenta cancelar e consulta o recibo pela chave",
+    "evidencia": "Contagens por tabela com o papel da aplicação e resposta do Mural",
+    "criterio": "Zero linhas em nove tabelas, nada a cancelar e found false",
+    "mecanismo": "RLS por app.organization_id; no Mural, a organização sai da credencial",
+    "sabotagem": [
+      {
+        "arquivo": "sql/executions.sql",
+        "trecho": "using (organization_id = autonomy.current_organization())",
+        "troca": "using (true)"
+      }
+    ]
+  },
+  {
+    "id": "C23",
+    "nome": "isolamento de memória",
+    "camada": "produto",
+    "condicao_inicial": "Uma organização ensinou uma preferência",
+    "acao": "As duas fazem um pedido novo",
+    "evidencia": "Evento do plano de cada uma",
+    "criterio": "Só quem ensinou recebe o plano ajustado",
+    "mecanismo": "estudio.memory com RLS por organização. A memória é do produto, e não da Autonomy",
+    "sabotagem": [
+      {
+        "arquivo": "examples/estudio-audiovisual/estudio/estudio.sql",
+        "trecho": "create policy own_memory on estudio.memory using (organization_id = autonomy.current_organization());",
+        "troca": "create policy own_memory on estudio.memory using (true);"
+      }
+    ]
+  },
+  {
+    "id": "C24",
+    "nome": "correlação entre produtos",
+    "camada": "protocol",
+    "condicao_inicial": "Pedido entregue com vínculo ativo",
+    "acao": "O estúdio publica, e o Mural avisa por evento",
+    "evidencia": "Os dois bancos: execução, efeito, recibo, publicação, evento e reação",
+    "criterio": "Uma correlação só nos dois lados, cada passo aponta sua causa, e hop vai de 0 a 2",
+    "mecanismo": "correlation_id, causation_id e hop no contexto da ação e no envelope do evento",
+    "sabotagem": [
+      {
+        "arquivo": "examples/estudio-audiovisual/mural/mural.ts",
+        "trecho": "{ correlation_id: context.correlation_id, causation_id",
+        "troca": "{ correlation_id: randomUUID(), causation_id"
+      }
+    ]
+  },
+  {
+    "id": "C25",
+    "nome": "compatibilidade de versões",
+    "camada": "protocol",
+    "condicao_inicial": "Mural fala 0.1; depois, um par que só fala 0.2",
+    "acao": "Ações chegam com 0.1.9, 0.2.0 e sem contexto; o estúdio tenta publicar no par futuro",
+    "evidencia": "Recibos, erros, publicações e chamadas feitas",
+    "criterio": "A mesma linha é aceita, a outra recebe unsupported_version sem efeito, e o estúdio não envia a ação",
+    "mecanismo": "Comparação por linha de versão, nos dois lados",
+    "sabotagem": [
+      {
+        "arquivo": "examples/estudio-audiovisual/mural/mural.ts",
+        "trecho": "if (!speaks([VERSION], context.protocol_version)) return",
+        "troca": "if (false) return"
+      }
+    ]
+  },
+  {
+    "id": "C26",
+    "nome": "evento desconhecido",
+    "camada": "protocol",
+    "condicao_inicial": "Vínculo ativo",
+    "acao": "Chega um tipo que o estúdio não conhece, e depois um conhecido com campos a mais",
+    "evidencia": "Status, eventos gravados e execuções",
+    "criterio": "O desconhecido recebe 2xx, fica registrado e não gera reação; o conhecido é tratado",
+    "mecanismo": "receiveEvent grava antes de olhar o tipo",
+    "sabotagem": [
+      {
+        "arquivo": "examples/estudio-audiovisual/estudio/estudio.ts",
+        "trecho": "  const reaction = REACTIONS[event.type];\n",
+        "troca": "  const reaction = REACTIONS[event.type];\n  if (!reaction) return 422;\n"
+      }
+    ]
+  },
+  {
+    "id": "C27",
+    "nome": "capacidade indisponível",
+    "camada": "protocol",
+    "condicao_inicial": "Vínculo que não concede publicar",
+    "acao": "O estúdio entrega um vídeo e consulta o manifesto",
+    "evidencia": "Chamadas na rede, estado da publicação e pendência",
+    "criterio": "A ação não é enviada, a entrega fica de pé, e a pendência diz o que falta",
+    "mecanismo": "A capacidade é conferida no manifesto antes de pedir",
+    "sabotagem": [
+      {
+        "arquivo": "examples/estudio-audiovisual/estudio/agents.ts",
+        "trecho": "if (manifest && !capability) return",
+        "troca": "if (false) return"
+      }
+    ]
+  },
+  {
+    "id": "C28",
+    "nome": "auditoria",
+    "camada": "autonomy",
+    "condicao_inicial": "Pedido entregue, publicado e com retorno",
+    "acao": "A história é lida pela correlação, e a aplicação tenta alterar e apagar eventos",
+    "evidencia": "Eventos, causas, autor da decisão e erro do banco",
+    "criterio": "Os dez tipos de fato estão lá, toda causa existe, a decisão diz quem e sobre qual hash, e nada pode ser reescrito",
+    "mecanismo": "Módulo events, na transação do fato, sem permissão de update nem delete",
+    "sabotagem": [
+      {
+        "arquivo": "sql/events.sql",
+        "trecho": "grant select, insert on autonomy.events to autonomy_app;",
+        "troca": "grant all on autonomy.events to autonomy_app;"
+      }
+    ]
+  },
+  {
+    "id": "C29",
+    "nome": "feedback",
+    "camada": "produto",
+    "condicao_inicial": "Aprovação pendente com 45 segundos",
+    "acao": "A pessoa nega dizendo que quer mais curto; depois faz outro pedido",
+    "evidencia": "Conteúdo das versões e pedidos ao provedor",
+    "criterio": "A segunda versão tem 30 segundos refazendo só a montagem, e o pedido seguinte já nasce com 30",
+    "mecanismo": "A observação vira memória na transação da decisão, e o plano a lê",
+    "sabotagem": [
+      {
+        "arquivo": "examples/estudio-audiovisual/estudio/agents.ts",
+        "trecho": "const seconds = rows[0]?.value ?? DEFAULT_SECONDS;",
+        "troca": "const seconds = DEFAULT_SECONDS;"
+      }
+    ]
+  },
+  {
+    "id": "C30",
+    "nome": "independência",
+    "camada": "produto",
+    "condicao_inicial": "Estúdio sem vínculo; depois, vinculado a um par fora do ar",
+    "acao": "Um pedido é feito em cada caso; o Mural é chamado com o estúdio inalcançável",
+    "evidencia": "Entregas, estado da publicação e recibo do Mural",
+    "criterio": "O estúdio entrega nos dois casos, a publicação espera à parte, e o Mural atende sozinho",
+    "mecanismo": "Publicar é outra execução, criada só quando há vínculo",
+    "sabotagem": [
+      {
+        "arquivo": "examples/estudio-audiovisual/estudio/agents.ts",
+        "trecho": "  if (link) {\n    await submitExecution",
+        "troca": "  if (!link) throw new Error(\"falta o par\");\n  {\n    await submitExecution"
+      }
+    ]
+  }
+]
