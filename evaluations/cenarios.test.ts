@@ -258,7 +258,7 @@ test("C15 aprovação expirada", async () => {
   assert.deepEqual(await world.decide(approval, "approved"), { ok: false, reason: "expired" });
   await world.drain();
   const order = await world.execution("pedido");
-  assert.deepEqual([order.state, order.outcome], ["failed", "not_applied"]);
+  assert.deepEqual([order.state, order.outcome], ["canceled", "not_applied"], "encerrado por regra, e não por defeito");
   assert.match(order.error, /silêncio é não/);
   assert.equal(await world.count("estudio.deliveries"), 0);
   assert.equal((await world.org((q) => listPendingItems(q))).length, 1);
@@ -271,7 +271,7 @@ test("C16 aprovação recusada", async () => {
   await world.decide(approval, "denied");
   await world.drain();
   const order = await world.execution("pedido");
-  assert.deepEqual([order.state, order.outcome, order.result], ["completed", "not_applied", { delivered: false, reason: "approval_denied" }]);
+  assert.deepEqual([order.state, order.outcome], ["canceled", "not_applied"]);
   assert.equal(await world.count("estudio.deliveries"), 0);
   assert.deepEqual(await world.decide(approval, "approved"), { ok: false, reason: "denied" });
   assert.equal((await world.org((q) => listPendingItems(q))).length, 0, "a pessoa já sabe");
@@ -456,6 +456,8 @@ test("C28 auditoria", async () => {
   for (const type of ["pedido.recebido", "plano.feito", "parte.delegada", "midia.gerada", "versao.revisada", "aprovacao.pedida", "aprovacao.decidida", "video.entregue", "publicacao.confirmada", "retorno.registrado"]) {
     assert.ok(story.some((event) => event.type === `estudio.${type}`), `falta ${type}`);
   }
+  const ends = story.filter((event) => event.type === "execution.completed").map((event) => [(event.data as Json).kind, (event.data as Json).agent_version]);
+  assert.deepEqual(ends.sort(), [["edicao", "1"], ["narrativa", "1"], ["pedido", "1"], ["publicar", "1"], ["retorno", "1"], ["visuais", "1"]], "todo fim fica registrado, com a versão do agente");
   const known = new Set((await world.rows("select id from autonomy.executions union select id from autonomy.events union select idempotency_key from autonomy.effects")).map((row) => row.id));
   assert.deepEqual(story.filter((event) => !known.has(event.causation_id)), [], "todo fato aponta uma causa que existe");
   const decision = story.find((event) => event.type === "estudio.aprovacao.decidida")!;
@@ -499,4 +501,26 @@ test("C30 independência", async () => {
   await world.muralDb.admin("update mural.links set events_url = 'http://127.0.0.1:9/nada' where id = $1", [peer.mural.link_id]);
   const alone = await peer.call("mural_publish", video(), { meta: { [CONTEXT]: contextOf() } });
   assert.equal(alone._meta[RECEIPT].outcome, "applied");
+});
+
+test("C31 recusa depois de resposta perdida", async () => {
+  // O provedor gera, perde a resposta e sai do ar: nem a consulta responde, e a repetição toma 503.
+  world.provider.faults.push("lose_response");
+  world.provider.onEffect = () => {
+    if (world.provider.jobs.size === 1) world.provider.down = true;
+  };
+  await world.order();
+  await world.drain();
+  world.advance(15);
+  await world.drain();
+  const doubtful = await world.execution("narrativa");
+  assert.deepEqual([doubtful.state, doubtful.outcome, doubtful.attempts, doubtful.open_effects], ["submitted", "unknown", 2, ["narracao"]]);
+  assert.equal(await world.count("autonomy.budget_reservations where key like '%/narracao' and state = 'reserved'"), 1, "o que talvez foi cobrado continua reservado");
+  world.provider.down = false;
+  world.advance(60);
+  await world.drain();
+  assert.ok(await world.pendingApproval());
+  const narrations = world.provider.requests.filter((request) => request.kind === "narration");
+  assert.equal(new Set(narrations.map((request) => request.key)).size, 1, "a chave não muda enquanto há dúvida");
+  assert.equal([...world.provider.jobs.values()].filter((job) => job.kind === "narration").length, 1);
 });

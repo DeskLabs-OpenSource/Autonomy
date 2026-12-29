@@ -28,8 +28,8 @@
     "sabotagem": [
       {
         "arquivo": "src/worker.ts",
-        "trecho": "\"update autonomy.executions set next_step = $3 where",
-        "troca": "\"update autonomy.executions set next_step = coalesce(next_step, $3) where"
+        "trecho": "\"update autonomy.executions set next_step = $3, open",
+        "troca": "\"update autonomy.executions set next_step = coalesce(next_step, $3), open"
       }
     ]
   },
@@ -114,7 +114,7 @@
     "acao": "O estúdio publica no Mural",
     "evidencia": "Desfecho da execução e do efeito, chamadas na rede e publicações no Mural",
     "criterio": "Fica unknown enquanto não se sabe, vira applied por consulta, e a ação é enviada uma vez só",
-    "mecanismo": "Erro depois do envio é unknown; runEffect consulta o recibo antes de repetir",
+    "mecanismo": "Erro depois do envio é unknown; ctx.effect não conclui na dúvida, e runEffect consulta o recibo antes de repetir",
     "sabotagem": [
       {
         "arquivo": "examples/estudio-audiovisual/estudio/agents.ts",
@@ -152,7 +152,7 @@
     "sabotagem": [
       {
         "arquivo": "sql/executions.sql",
-        "trecho": "    insert into autonomy.pending_items (organization_id, execution_id, reason, created_at)\n    values (new.organization_id, new.id, coalesce(new.error, 'failed'), new.updated_at);",
+        "trecho": "    insert into autonomy.pending_items (organization_id, execution_id, reason, created_at)\n    values (new.organization_id, new.id, coalesce(new.error, new.state), new.updated_at);",
         "troca": "    null;"
       }
     ]
@@ -249,8 +249,8 @@
     "condicao_inicial": "Aprovação pendente há mais de 24 horas",
     "acao": "A pessoa aprova tarde, e a fila é trabalhada",
     "evidencia": "Resposta à decisão, estado do pedido, entregas e pendências",
-    "criterio": "A decisão tardia é recusada, nada é entregue, e o pedido termina com pendência",
-    "mecanismo": "O prazo é conferido no ato da decisão; espera vencida volta sem resposta, e isso é não",
+    "criterio": "A decisão tardia é recusada, nada é entregue, e o pedido termina em canceled, com pendência",
+    "mecanismo": "O prazo é conferido no ato da decisão; espera vencida volta sem resposta, e isso é não; ctx.cancel com needs_person abre a pendência",
     "sabotagem": [
       {
         "arquivo": "src/approvals.ts",
@@ -265,13 +265,13 @@
     "camada": "produto",
     "condicao_inicial": "Aprovação pendente",
     "acao": "A pessoa nega sem pedir outra versão e depois tenta aprovar",
-    "evidencia": "Estado, desfecho e resultado do pedido; entregas",
-    "criterio": "O pedido termina em not_applied, nada é entregue, e a decisão não muda",
-    "mecanismo": "O agente encerra com finishWithoutEffect; consumeApproval também recusaria",
+    "evidencia": "Estado e desfecho do pedido; entregas; pendências",
+    "criterio": "O pedido termina em canceled e not_applied, nada é entregue, e a decisão não muda",
+    "mecanismo": "Só a decisão approved segue adiante; consumeApproval também recusaria",
     "sabotagem": [
       {
         "arquivo": "examples/estudio-audiovisual/estudio/agents.ts",
-        "trecho": "if (reply.value.decision === \"denied\") {",
+        "trecho": "if (reply.value.decision !== \"approved\") {",
         "troca": "if (false) {"
       }
     ]
@@ -475,8 +475,8 @@
     "condicao_inicial": "Pedido entregue, publicado e com retorno",
     "acao": "A história é lida pela correlação, e a aplicação tenta alterar e apagar eventos",
     "evidencia": "Eventos, causas, autor da decisão e erro do banco",
-    "criterio": "Os dez tipos de fato estão lá, toda causa existe, a decisão diz quem e sobre qual hash, e nada pode ser reescrito",
-    "mecanismo": "Módulo events, na transação do fato, sem permissão de update nem delete",
+    "criterio": "Os dez tipos de fato e o fim de cada execução estão lá, toda causa existe, a decisão diz quem e sobre qual hash, e nada pode ser reescrito",
+    "mecanismo": "Módulo events, na transação do fato, sem permissão de update nem delete; executions-events.sql grava o fim",
     "sabotagem": [
       {
         "arquivo": "sql/events.sql",
@@ -516,6 +516,23 @@
         "arquivo": "examples/estudio-audiovisual/estudio/agents.ts",
         "trecho": "  if (link) {\n    await submitExecution",
         "troca": "  if (!link) throw new Error(\"falta o par\");\n  {\n    await submitExecution"
+      }
+    ]
+  },
+  {
+    "id": "C31",
+    "nome": "recusa depois de resposta perdida",
+    "camada": "autonomy",
+    "condicao_inicial": "O provedor gerou a narração, perdeu a resposta e saiu do ar, até para consulta",
+    "acao": "A repetição toma 503, e depois o provedor volta",
+    "evidencia": "Desfecho, efeito em aberto, reserva de orçamento, chaves recebidas pelo provedor e mídias geradas",
+    "criterio": "A recusa da repetição não encerra a dúvida da primeira: mesma chave, uma mídia e a reserva mantida",
+    "mecanismo": "in_doubt em settleEffect: not_applied depois de tentativa sem resposta continua unknown",
+    "sabotagem": [
+      {
+        "arquivo": "src/effects.ts",
+        "trecho": "case when $3 = 'not_applied' and in_doubt and not $8 then",
+        "troca": "case when $3 = 'not_applied' and false and not $8 then"
       }
     ]
   }

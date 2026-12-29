@@ -22,6 +22,8 @@ export interface Link {
 }
 
 export const UNIT = "usd_cents";
+/** A versão dos agentes: mudou o que eles fazem, mude aqui. Aparece no evento de fim de cada execução. */
+export const AGENT_VERSION = "1";
 export const scopeOf = (executionId: string): string => `execucao/${executionId}`;
 export const at = (deps: EstudioDeps): { now?: Date } => (deps.now ? { now: deps.now() } : {});
 
@@ -37,7 +39,7 @@ export const afterMessage = (message: { id: string; correlation_id: string; hop:
 export async function submitOrder(deps: EstudioDeps, organizationId: string, order: { order_id: string; theme: string; budget: number }): Promise<Execution> {
   return deps.forOrganization(organizationId)(async (q) => {
     const { execution, created } = await submitExecution(q, {
-      kind: "pedido", agent: "direcao", goal: `Entregar um vídeo aprovado sobre: ${order.theme}`, input: { theme: order.theme },
+      kind: "pedido", agent: "direcao", agent_version: AGENT_VERSION, goal: `Entregar um vídeo aprovado sobre: ${order.theme}`, input: { theme: order.theme },
       dedupe_key: `pedido/${order.order_id}`, budget: { unit: UNIT, limit: order.budget }, ...at(deps),
     });
     if (created) {
@@ -100,7 +102,7 @@ const REACTIONS: Record<string, { schema: string; react: (deps: EstudioDeps, q: 
     schema: "event.execution.completed.v1",
     react: (deps, q, _linkId, event) =>
       submitExecution(q, {
-        kind: "retorno", agent: "atendimento", goal: "Ligar o que o outro produto contou ao pedido que o causou",
+        kind: "retorno", agent: "atendimento", agent_version: AGENT_VERSION, goal: "Ligar o que o outro produto contou ao pedido que o causou",
         input: { event_id: event.id, resource_id: event.data.resource?.id ?? null }, ...afterMessage({ id: event.id, correlation_id: event.correlationid, hop: event.hop }), ...at(deps),
       }),
   },

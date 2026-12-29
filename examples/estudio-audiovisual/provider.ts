@@ -25,7 +25,7 @@ export const httpProvider = (url: string, timeout_ms = 3000): MediaProvider => (
   async generate({ idempotency_key, body }) {
     const response = await fetch(`${url}/jobs/${idempotency_key}`, { method: "PUT", body: JSON.stringify(body), signal: AbortSignal.timeout(timeout_ms) });
     if (response.status === 200) return { outcome: "applied", receipt: await response.json() };
-    if (response.status === 503) return { outcome: "not_applied", reason: "unavailable" };
+    if (response.status === 503) return { outcome: "not_applied", reason: "unavailable", retryable: true };
     if (response.status === 422) return { outcome: "not_applied", reason: "refused" };
     return { outcome: "unknown", reason: `HTTP ${response.status}` };
   },
@@ -55,6 +55,8 @@ export async function startSimulatedProvider() {
     faults: [] as (Fault | null)[],
     /** Falha em todos, depois de esgotada a lista. */
     always: null as Fault | null,
+    /** Fora do ar para tudo, até para a consulta. */
+    down: false,
     prices: { ...PRICES },
     /** Roda depois do efeito e antes da resposta. */
     onEffect: undefined as ((job: Job) => Promise<void> | void) | undefined,
@@ -63,12 +65,13 @@ export async function startSimulatedProvider() {
   const server = createServer(async (request, response) => {
     const key = request.url!.replace("/jobs/", "");
     const send = (status: number, value?: unknown) => response.writeHead(status, { "content-type": "application/json" }).end(value && JSON.stringify(value));
+    if (request.method === "GET" && simulated.down) return send(503);
     if (request.method === "GET") return jobs.has(key) ? send(200, jobs.get(key)) : send(404);
     let body = "";
     for await (const chunk of request) body += chunk;
     const kind = JSON.parse(body).kind as MediaKind;
     simulated.requests.push({ key, kind });
-    const fault = simulated.faults.shift() ?? simulated.always;
+    const fault = simulated.down ? "unavailable" : (simulated.faults.shift() ?? simulated.always);
     if (fault === "unavailable") return send(503);
     if (fault === "refused") return send(422);
     if (!jobs.has(key)) {

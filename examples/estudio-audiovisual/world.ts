@@ -23,6 +23,7 @@ async function install(db: TestDb, schema: string, file: string): Promise<void> 
 }
 export async function estudioDb(): Promise<TestDb> {
   const db = await createTestDb(["events", "budget", "approvals", "executions", "effects"]);
+  await db.admin(sqlOf("../../sql/executions-events.sql"));
   await install(db, "estudio", "estudio/estudio.sql");
   return db;
 }

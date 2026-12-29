@@ -1,17 +1,17 @@
 // Os agentes do estúdio. São funções fixas: nenhum chama modelo de linguagem. O que o exemplo prova é o
 // que está em volta de um agente (passos, orçamento, aprovação, retomada), e não a qualidade do texto.
 import {
-  AutonomyError, closeSlice, consumeApproval, openSlice, recordEvent, releaseBudget, requestApproval, reserveBudget, runEffect, settleBudget, spawnChild, submitExecution,
+  AutonomyError, closeSlice, consumeApproval, openSlice, recordEvent, releaseBudget, requestApproval, reserveBudget, settleBudget, spawnChild, submitExecution,
   type CheckResult, type ChildrenResult, type ExecutionContext, type Handler, type Query, type SendResult,
 } from "../../../src/index.ts";
 import { CONTEXT, ERROR, PeerError, RECEIPT, speaks, VERSION, violations, type Json } from "../common/protocol.ts";
 import { PRICES, type MediaKind } from "../provider.ts";
-import { activeLink, at, peerOf, scopeOf, UNIT, type EstudioDeps } from "./estudio.ts";
+import { activeLink, AGENT_VERSION, at, peerOf, scopeOf, UNIT, type EstudioDeps } from "./estudio.ts";
 
 const HOUR = 3600;
 const DEFAULT_SECONDS = 45;
 const MAX_VERSIONS = 3;
-/** Maior que o prazo das chamadas (3 s no provedor, 5 s no par) e menor que a espera de uma nova tentativa (10 s). */
+/** Maior que o prazo das chamadas: 3 s no provedor, 5 s no par. É também o prazo que vai no pedido ao par. */
 const FLIGHT_SECONDS = 8;
 export const APPROVAL_SECONDS = 24 * HOUR;
 export const PUBLISH_TOOL = "mural_publish";
@@ -27,7 +27,7 @@ const record = (q: Query, ctx: ExecutionContext, type: string, subject: string, 
 
 /** Entrega uma parte a outro agente, com a fatia do orçamento dela. */
 async function delegate(q: Query, ctx: ExecutionContext, deps: EstudioDeps, part: { kind: string; agent: string; goal: string; input: Json; cents: number }): Promise<string> {
-  const child = await spawnChild(q, ctx.lease, { kind: part.kind, agent: part.agent, goal: part.goal, input: part.input, budget: { unit: UNIT, limit: part.cents }, ...at(deps) });
+  const child = await spawnChild(q, ctx.lease, { kind: part.kind, agent: part.agent, agent_version: AGENT_VERSION, goal: part.goal, input: part.input, budget: { unit: UNIT, limit: part.cents }, ...at(deps) });
   const slice = await openSlice(q, { from: scopeOf(ctx.execution.id), scope: scopeOf(child.id), unit: UNIT, limit: part.cents });
   if (!slice.ok) throw new AutonomyError("budget_exceeded", `faltam ${part.cents - slice.available} centavos para ${part.agent}`);
   await record(q, ctx, "estudio.parte.delegada", child.id, { to: part.agent, goal: part.goal, budget: part.cents });
@@ -79,15 +79,16 @@ const pedido = (deps: EstudioDeps): Handler => async (ctx) => {
       return id;
     });
     const reply = await ctx.waitFor(`aprovacao-v${version}`, { deadline_seconds: APPROVAL_SECONDS });
-    if (!reply.answered) throw new AutonomyError("approval_expired", "ninguém decidiu no prazo, e silêncio é não", "never", "not_applied");
-    if (reply.value.decision === "denied") {
-      if (!reply.value.note) return ctx.finishWithoutEffect({ delivered: false, reason: "approval_denied" });
+    if (!reply.answered) return ctx.cancel("ninguém decidiu no prazo, e silêncio é não", { needs_person: true });
+    // Responder não é aprovar: só "approved" segue adiante.
+    if (reply.value.decision !== "approved") {
+      if (!reply.value.note) return ctx.cancel("a pessoa negou, e não pediu outra versão");
       seconds = /curto/i.test(reply.value.note) ? 30 : seconds;
       continue;
     }
     return ctx.tx("entregar", (q) => deliver(q, ctx, deps, approvalId, content));
   }
-  throw new AutonomyError("revision_limit_exceeded", `${MAX_VERSIONS} versões negadas`, "never", "not_applied");
+  return ctx.cancel(`${MAX_VERSIONS} versões negadas`, { needs_person: true });
 };
 
 /** Gasta a aprovação, grava a entrega e, se há outro produto vinculado, enfileira a publicação: tudo ou nada. */
@@ -101,7 +102,7 @@ async function deliver(q: Query, ctx: ExecutionContext, deps: EstudioDeps, appro
   const link = await activeLink(q);
   if (link) {
     await submitExecution(q, {
-      kind: "publicar", agent: "distribuicao", goal: "Publicar o vídeo no produto vinculado", input: { delivery_id: deliveryId, video_id: content.cut, title: content.title, duration_seconds: content.seconds },
+      kind: "publicar", agent: "distribuicao", agent_version: AGENT_VERSION, goal: "Publicar o vídeo no produto vinculado", input: { delivery_id: deliveryId, video_id: content.cut, title: content.title, duration_seconds: content.seconds },
       max_attempts: 5, correlation_id: ctx.execution.correlation_id, causation_id: ctx.execution.id, hop: ctx.execution.hop, ...at(deps),
     });
   }
@@ -109,28 +110,29 @@ async function deliver(q: Query, ctx: ExecutionContext, deps: EstudioDeps, appro
 }
 
 /** Gera uma mídia: reserva o preço, chama uma vez, acerta pelo gasto real. Retomar não gera de novo. */
-function produce(ctx: ExecutionContext, deps: EstudioDeps, step: string, request: { kind: MediaKind } & Json): Promise<string> {
-  return ctx.step(step, async ({ operation }) => {
-    const org = deps.forOrganization(ctx.execution.organization_id);
-    const reservation = { scope: scopeOf(ctx.execution.id), unit: UNIT, key: operation };
-    const reserved = await org((q) => reserveBudget(q, { ...reservation, amount: PRICES[request.kind] }));
-    if (!reserved.ok) throw new AutonomyError("budget_exceeded", `${step}: restam ${reserved.available} centavos`);
-    const { outcome, effect } = await runEffect(org, {
-      operation, body: request, flight_seconds: FLIGHT_SECONDS, key_ttl_seconds: deps.provider.key_ttl_seconds, ...at(deps),
-      send: (attempt) => deps.provider.generate(attempt),
-      check: (attempt) => deps.provider.find(attempt),
-      on_applied: async (q, { receipt, resolved_by }) => {
-        const job = receipt as { asset_id: string; cost: number };
-        await settleBudget(q, { ...reservation, spent: job.cost });
-        await record(q, ctx, "estudio.midia.gerada", job.asset_id, { kind: request.kind, cost: job.cost, resolved_by });
-      },
-    });
-    if (outcome === "applied") return (effect.receipt as { asset_id: string }).asset_id;
-    // Só devolve a reserva de quem sabidamente não gastou. Em `unknown` ela fica presa até se saber.
-    if (outcome === "not_applied") await org((q) => releaseBudget(q, reservation));
-    if (effect.reason === "refused") throw new AutonomyError("provider_refused", `${step}: o provedor recusou`, "never", "not_applied");
-    throw new Error(`${step}: ${effect.reason ?? "chamada em curso"}`);
+async function produce(ctx: ExecutionContext, deps: EstudioDeps, step: string, request: { kind: MediaKind } & Json): Promise<string> {
+  const org = deps.forOrganization(ctx.execution.organization_id);
+  const reservation = { scope: scopeOf(ctx.execution.id), unit: UNIT, key: `${ctx.execution.operation_id}/${step}` };
+  const reserved = await org((q) => reserveBudget(q, { ...reservation, amount: PRICES[request.kind] }));
+  if (!reserved.ok) return ctx.cancel(`${step}: restam ${reserved.available} centavos`, { needs_person: true });
+  // Só devolve a reserva de quem sabidamente não gastou. Em `unknown` ela fica presa até se saber.
+  const giveBack = () => org((q) => releaseBudget(q, reservation));
+  const made = await ctx.effect(step, {
+    body: request, flight_seconds: FLIGHT_SECONDS, key_ttl_seconds: deps.provider.key_ttl_seconds,
+    send: (attempt) => deps.provider.generate(attempt),
+    check: (attempt) => deps.provider.find(attempt),
+    on_applied: async (q, { receipt, resolved_by }) => {
+      const job = receipt as { asset_id: string; cost: number };
+      await settleBudget(q, { ...reservation, spent: job.cost });
+      await record(q, ctx, "estudio.midia.gerada", job.asset_id, { kind: request.kind, cost: job.cost, resolved_by });
+    },
+  }).catch(async (error) => {
+    if (error instanceof AutonomyError && error.code === "effect_not_applied") await giveBack();
+    throw error;
   });
+  if (made.outcome === "applied") return made.receipt.asset_id;
+  await giveBack();
+  throw new AutonomyError("provider_refused", `${step}: o provedor recusou`, "never", "not_applied");
 }
 
 /** Fecha a fatia na mesma transação do último passo: o que sobrou volta para quem delegou. */
@@ -161,16 +163,13 @@ const edicao = (deps: EstudioDeps): Handler => async (ctx) => {
   return { asset_id, seconds, narration, images };
 };
 
-const RETRYABLE = new Set(["peer_unavailable", "rate_limited", "idempotency_in_progress"]);
-
 /** Pede a publicação ao outro produto pelo Protocol. */
 const publicar = (deps: EstudioDeps): Handler => async (ctx) => {
   const org = deps.forOrganization(ctx.execution.organization_id);
   const { delivery_id, video_id, title, duration_seconds } = ctx.execution.input;
-  // Parar aqui só é "nada foi feito" se nenhuma tentativa anterior ficou sem resposta.
-  const giveUp = async (code: string, why: string): Promise<never> => {
-    const { rows } = await org((q) => q("select 1 from autonomy.effects where operation = $1 and outcome = 'unknown'", [`${ctx.execution.id}/publicar`]));
-    throw new AutonomyError(code, why, "never", rows[0] ? "unknown" : "not_applied");
+  // Se uma tentativa anterior ficou sem resposta, o banco troca este `not_applied` por `unknown`.
+  const giveUp = (code: string, why: string): never => {
+    throw new AutonomyError(code, why, "never", "not_applied");
   };
   const link = await org(activeLink);
   if (!link) return giveUp("link_revoked", "o vínculo não existe mais");
@@ -184,40 +183,38 @@ const publicar = (deps: EstudioDeps): Handler => async (ctx) => {
   if (manifest && !speaks(manifest.protocol.compatible, VERSION)) return giveUp("unsupported_version", `o outro produto fala ${manifest.protocol.compatible.join(", ")}`);
   if (manifest && !capability) return giveUp("capability_unavailable", `o outro produto não oferece ${PUBLISH_TOOL} a este vínculo`);
 
-  return ctx.step("publicar", async ({ operation }) => {
-    const { outcome, effect } = await runEffect(org, {
-      operation, body: { video_id, title, duration_seconds }, flight_seconds: FLIGHT_SECONDS, ...at(deps),
-      ...(capability?.idempotency.honored && { key_ttl_seconds: capability.idempotency.ttl_seconds }),
-      ...(manifest && {
-        async check({ idempotency_key }): Promise<CheckResult> {
-          const { structuredContent: found } = await peer("desklabs_get_receipt", { idempotency_key });
-          if (!found.found) return { found: false, absence_is_proof: found.absence_is_proof };
-          return found.receipt.outcome === "applied" ? { found: true, receipt: found.receipt } : { found: false, absence_is_proof: false };
-        },
-      }),
-      async send({ idempotency_key, body }) {
-        const context = {
-          protocol_version: VERSION, idempotency_key, correlation_id: ctx.execution.correlation_id, hop: ctx.execution.hop,
-          ...(ctx.execution.causation_id && { causation_id: ctx.execution.causation_id }), expires_at: new Date(Date.now() + 60_000).toISOString(),
-          actor: { product: "estudio", installation_id: deps.installation_id, agent: ctx.execution.agent, execution_id: ctx.execution.id },
-        };
-        try {
-          return outcomeOf(await peer(PUBLISH_TOOL, body as Json, { meta: { [CONTEXT]: context }, headers: { "idempotency-key": idempotency_key } }));
-        } catch (error) {
-          if (error instanceof PeerError && !error.sent) return { outcome: "not_applied", reason: "peer_unavailable" };
-          return { outcome: "unknown", reason: `outcome_unknown: ${(error as Error).message}` };
-        }
+  const published = await ctx.effect("publicar", {
+    body: { video_id, title, duration_seconds }, flight_seconds: FLIGHT_SECONDS,
+    ...(capability?.idempotency.honored && { key_ttl_seconds: capability.idempotency.ttl_seconds }),
+    ...(manifest && {
+      expiry_honored: true,
+      async check({ idempotency_key }): Promise<CheckResult> {
+        const { structuredContent: found } = await peer("desklabs_get_receipt", { idempotency_key });
+        if (!found.found) return { found: false, absence_is_proof: found.absence_is_proof };
+        return found.receipt.outcome === "applied" ? { found: true, receipt: found.receipt } : { found: false, absence_is_proof: false };
       },
-      on_applied: async (q, { receipt, resolved_by }) => {
-        const resource = (receipt as Json).resource?.id ?? null;
-        await q("update estudio.deliveries set post_id = $2 where id = $1", [delivery_id, resource]);
-        await record(q, ctx, "estudio.publicacao.confirmada", delivery_id, { resource, resolved_by, receipt_id: (receipt as Json).receipt_id ?? null });
-      },
-    });
-    if (outcome === "applied") return { published: true };
-    if (outcome === "not_applied" && !RETRYABLE.has(effect.reason!)) throw new AutonomyError("peer_refused", effect.reason!, "never", "not_applied");
-    throw new AutonomyError(outcome === "unknown" ? "outcome_unknown" : "peer_unavailable", effect.reason ?? "chamada em curso", "same_key", outcome);
+    }),
+    async send({ idempotency_key, body, expires_at }) {
+      const context = {
+        protocol_version: VERSION, idempotency_key, correlation_id: ctx.execution.correlation_id, hop: ctx.execution.hop,
+        ...(ctx.execution.causation_id && { causation_id: ctx.execution.causation_id }), expires_at: expires_at.toISOString(),
+        actor: { product: "estudio", installation_id: deps.installation_id, agent: ctx.execution.agent, execution_id: ctx.execution.id },
+      };
+      try {
+        return outcomeOf(await peer(PUBLISH_TOOL, body as Json, { meta: { [CONTEXT]: context }, headers: { "idempotency-key": idempotency_key } }));
+      } catch (error) {
+        if (error instanceof PeerError && !error.sent) return { outcome: "not_applied", reason: "peer_unavailable", retryable: true };
+        return { outcome: "unknown", reason: `outcome_unknown: ${(error as Error).message}` };
+      }
+    },
+    on_applied: async (q, { receipt, resolved_by }) => {
+      const resource = (receipt as Json | null)?.resource?.id ?? null;
+      await q("update estudio.deliveries set post_id = $2 where id = $1", [delivery_id, resource]);
+      await record(q, ctx, "estudio.publicacao.confirmada", delivery_id, { resource, resolved_by, receipt_id: (receipt as Json | null)?.receipt_id ?? null });
+    },
   });
+  if (published.outcome === "applied") return { published: true };
+  return giveUp("peer_refused", published.reason);
 };
 
 /** O que a resposta do outro produto prova. Resposta fora da forma não prova nada. */
@@ -227,10 +224,15 @@ function outcomeOf(result: Json): SendResult {
   if (receipt) {
     if (violations("receipt", receipt).length > 0) return { outcome: "unknown", reason: "recibo fora da forma" };
     if (receipt.outcome === "applied") return { outcome: "applied", receipt };
-    return { outcome: receipt.outcome, reason: receipt.error?.code ?? receipt.state };
+    const reason = receipt.error?.code ?? receipt.state;
+    // Trabalho aceito e ainda não feito não é recusa: o efeito pode vir depois.
+    if (receipt.outcome === "unknown" || !["completed", "failed", "canceled", "rejected"].includes(receipt.state)) return { outcome: "unknown", reason };
+    return { outcome: "not_applied", reason, key_spent: true, retryable: receipt.error?.retry === "same_key" };
   }
+  // Recusa sem recibo não gastou a chave e fala só desta tentativa.
   const error = result._meta?.[ERROR];
-  if (error) return { outcome: error.outcome === "not_applied" ? "not_applied" : "unknown", reason: String(error.code) };
+  if (error?.outcome === "not_applied") return { outcome: "not_applied", reason: String(error.code), retryable: error.retry === "same_key" };
+  if (error) return { outcome: "unknown", reason: String(error.code) };
   return result.isError ? { outcome: "not_applied", reason: "tool_error" } : { outcome: "applied", receipt: {} };
 }
 

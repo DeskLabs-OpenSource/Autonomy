@@ -1,6 +1,6 @@
 # Avaliações
 
-Trinta cenários de autonomia, cada um com condição inicial, ação, evidência, critério, mecanismo e a
+Trinta e um cenários de autonomia, cada um com condição inicial, ação, evidência, critério, mecanismo e a
 sabotagem que o derruba, em [`cenarios.json`](cenarios.json). O teste de mesmo ID está em
 [`cenarios.test.ts`](cenarios.test.ts) e roda contra o [estúdio](../examples/estudio-audiovisual), com
 Postgres de verdade e o Mural em outro processo.
