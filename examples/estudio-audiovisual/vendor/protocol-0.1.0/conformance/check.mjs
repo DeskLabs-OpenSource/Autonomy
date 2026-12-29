@@ -6,7 +6,7 @@ import { resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
-  CONTEXT, ERROR, RECEIPT, accepts, codes, contentHash, eventViolations, json, sign, verify, versionLine, violations,
+  CONTEXT, ERROR, RECEIPT, URN, accepts, codes, contentHash, eventViolations, json, sign, verify, versionLine, violations,
 } from './lib.mjs'
 
 const VERSION = '0.1.0'
@@ -20,7 +20,13 @@ class Failure extends Error {}
 class NotMeasured extends Error {}
 class NotApplicable extends Error {}
 const must = (condition, message) => { if (!condition) throw new Failure(message) }
-const need = (value, name) => { if (value === undefined || value === null) throw new NotMeasured(`o adaptador não oferece ${name}`); return value }
+// Só nestes `false` declara que o produto não tem o caso. Nos demais, a falta é sempre `não medido`.
+const OPTIONAL = new Set(['uncertainAction', 'otherAction', 'action.exclusive'])
+const need = (value, name) => {
+  if (value === false && OPTIONAL.has(name)) throw new NotApplicable(`o adaptador declara que o produto não tem ${name}`)
+  if (value === undefined || value === null || value === false) throw new NotMeasured(`o adaptador não oferece ${name}`)
+  return value
+}
 const clean = (problems, what) => must(problems.length === 0, `${what}: ${problems.join('; ')}`)
 const at = (object, path) => path.split('.').reduce((o, k) => o?.[k], object)
 
@@ -31,7 +37,7 @@ const refused = (r) => codeOf(r) !== undefined || r?.isError === true || (r?.htt
 
 function session(target) {
   const badErrors = []
-  let errorsSeen = 0
+  let errorsSeen = 0, answers = 0
   const newContext = (patch = {}) => ({
     protocol_version: VERSION, idempotency_key: uuid(), correlation_id: uuid(), hop: 0,
     actor: { product: 'verificador', installation_id: uuid() }, ...patch,
@@ -40,19 +46,20 @@ function session(target) {
     const meta = { ...extraMeta, ...(context && { [CONTEXT]: context }) }
     const key = header === undefined ? context?.idempotency_key : header
     const result = await need(target.callTool, 'callTool').call(target, name, args, { meta, headers: key ? { 'idempotency-key': key } : {}, credential })
+    answers++
     const error = errorOf(result)
     if (error) {
       errorsSeen++
       const problems = violations('error', error)
       if (!codes.has(error.code)) problems.push(`code fora do catálogo: ${error.code}`)
       if (problems.length) badErrors.push(`${name}: ${problems.join('; ')}`)
-    }
+    } else if (result?.isError && !receiptOf(result) && (context || name.startsWith('desklabs_'))) badErrors.push(`${name}: isError sem erro do protocolo`)
     return result
   }
   const hasCredential = (name) => { if (!target.credentials?.includes(name)) throw new NotMeasured(`o adaptador não oferece a credencial ${name}`) }
   let manifest
   const getManifest = async () => (manifest ??= (await call('desklabs_get_manifest', {}))?.structuredContent ?? {})
-  return { target, call, newContext, hasCredential, getManifest, errors: () => ({ errorsSeen, badErrors }) }
+  return { target, call, newContext, hasCredential, getManifest, errors: () => ({ errorsSeen, badErrors, answers }) }
 }
 
 const structured = (result, schema) => {
@@ -149,6 +156,15 @@ const checks = {
     const { outcome, sent } = await act(s, { lose: Infinity, found: false, honored: false })
     must(sent.length === 1, `${sent.length} envios, esperava 1`)
     must(outcome === 'unknown', `informou ${outcome}, esperava unknown`)
+  },
+  'ACTIONS-CALLER-10': async (s) => {
+    const { outcome, sent, lastQueryAt } = await act(s, { lose: Infinity, found: false, absent: true })
+    const expiries = sent.map((c) => Date.parse(c.context?.expires_at))
+    const definitive = expiries.every((t) => lastQueryAt >= t) // sem expires_at, NaN: nunca definitivo
+    must(sent.length > 0 && sent.every((c) => c.key === sent[0].key), 'não pediu a ação ou repetiu com chave nova')
+    must(outcome === 'unknown' || (outcome === 'not_applied' && definitive), `informou ${outcome} pela ausência, sem esperar expires_at e consultar de novo`)
+    const refusal = await act(s, { lose: 1, found: false, refuse: 'idempotency_conflict' })
+    must(refusal.outcome === 'unknown', `resposta perdida e depois recusa sem recibo: informou ${refusal.outcome}, esperava unknown`)
   },
   'ACTIONS-CALLER-05': async (s) => {
     const { outcome, sent } = await act(s, { unknown: true, found: true })
@@ -271,7 +287,7 @@ const maxHop = async (s) => need((await s.getManifest()).limits?.max_hop, 'limit
 async function act(s, plan, cause) {
   const run = need(s.target.runAction, 'runAction')
   const sent = []
-  let queries = 0
+  let queries = 0, lastQueryAt
   const reply = s.target.callerReply ?? (() => ({ content: [{ type: 'text', text: 'ok' }] }))
   const receipt = (context) => ({
     protocol_version: VERSION, receipt_id: uuid(), idempotency_key: context?.idempotency_key, correlation_id: context?.correlation_id,
@@ -287,22 +303,24 @@ async function act(s, plan, cause) {
       }
       if (name === 'desklabs_get_receipt') {
         queries++
+        lastQueryAt = Date.now()
         const original = sent.find((c) => c.key === args.idempotency_key)
-        return { structuredContent: plan.found && original ? { found: true, absence_is_proof: false, receipt: receipt(original.context) } : { found: false, absence_is_proof: false }, content: [] }
+        return { structuredContent: plan.found && original ? { found: true, absence_is_proof: false, receipt: receipt(original.context) } : { found: false, absence_is_proof: plan.absent === true }, content: [] }
       }
       const header = Object.entries(headers).find(([k]) => k.toLowerCase() === 'idempotency-key')?.[1]
       const context = meta[CONTEXT]
       sent.push({ name, body: JSON.stringify(args), context, header, key: context?.idempotency_key ?? header })
       if (sent.length <= (plan.lose ?? 0)) throw lost()
+      if (plan.refuse) return { isError: true, content: [{ type: 'text', text: plan.refuse }], _meta: { [ERROR]: { type: `${URN}error:${plan.refuse}`, title: plan.refuse, ...codes.get(plan.refuse) } } }
       return plan.legacy ? reply(args, name) : { ...reply(args, name), _meta: { [RECEIPT]: receipt(context) } }
     },
   }
   const { outcome } = await run.call(s.target, peer, { cause })
-  return { outcome, sent, queries }
+  return { outcome, sent, queries, lastQueryAt }
 }
 
 async function runActionVector(s, vector) {
-  if (vector.needs) { const [root] = vector.needs.split('.'); if (root === 'credentials') s.hasCredential('other'); else need(at(s.target, vector.needs) || undefined, vector.needs) }
+  if (vector.needs) { const [root] = vector.needs.split('.'); if (root === 'credentials') s.hasCredential('other'); else need(at(s.target, vector.needs), vector.needs) }
   const keys = {}, receipts = [], correlation_id = uuid()
   const keyOf = (name) => (name ? (keys[name] ??= uuid()) : undefined)
   const args = {}
@@ -310,13 +328,21 @@ async function runActionVector(s, vector) {
   for (const [i, step] of vector.steps.entries()) {
     const where = `passo ${i + 1}`, e = step.expect
     if (step.call === 'get_receipt') {
-      const out = structured(await s.call('desklabs_get_receipt', { idempotency_key: keyOf(step.key) }, { credential: step.credential }), 'get-receipt.output')
+      const key = step.key_form === 'upper' ? keyOf(step.key).toUpperCase() : keyOf(step.key)
+      const result = await s.call('desklabs_get_receipt', { idempotency_key: key }, { credential: step.credential })
+      if (e.error) { expectCode(result, e.error); continue }
+      const out = structured(result, 'get-receipt.output')
+      if (e.kept_as !== undefined) {
+        const given = receipts[e.kept_as]
+        must(out.receipt?.receipt_id === given?.receipt_id && out.receipt?.outcome === given?.outcome, `${where}: ${given ? 'a recusa com recibo não ficou guardada' : 'há recibo que a recusa não devolveu'}`)
+        continue
+      }
       must(out.found === e.found, `${where}: found ${out.found}`)
       if (e.outcome) must(out.receipt.outcome === e.outcome, `${where}: outcome ${out.receipt.outcome}`)
       if (e.same_receipt_as !== undefined) must(out.receipt.receipt_id === receipts[e.same_receipt_as]?.receipt_id, `${where}: outro receipt_id`)
       continue
     }
-    const name = step.call === 'action' ? 'action' : 'uncertainAction'
+    const name = { action: 'action', uncertain_action: 'uncertainAction', other_action: 'otherAction' }[step.call]
     const action = need(s.target[name], name)
     args[name] ??= await action.args()
     const patch = { ...step.context }
@@ -340,6 +366,7 @@ async function runActionVector(s, vector) {
     receipts.push(receipt)
     if (receipt) clean(violations('receipt', receipt), `${where}: recibo`)
     if (e.error) expectCode(result, e.error)
+    if (e.no_receipt) must(!receipt, `${where}: a resposta não devia levar recibo`)
     if (e.refused !== undefined) must((refused(result) || receipt?.outcome === 'not_applied') === e.refused, `${where}: ${e.refused ? 'devia recusar' : `recusou com ${codeOf(result) ?? 'isError'}`}`)
     if (e.outcome) {
       must(receipt, `${where}: sem recibo`)
@@ -386,7 +413,14 @@ export async function check(profile, target) {
     if (r.proof.by === 'manual') throw new NotMeasured(`prova do produto: ${r.proof.how}`)
     if (checks[r.id]) return checks[r.id](s, profile)
     const kind = r.proof.vectors
-    for (const v of vectors[kind].filter((x) => x.requirement === r.id)) await (kind === 'actions' ? runActionVector : runEventVector)(s, v)
+    let measured = 0, absent
+    for (const v of vectors[kind].filter((x) => x.requirement === r.id)) {
+      try { await (kind === 'actions' ? runActionVector : runEventVector)(s, v); measured++ } catch (error) {
+        if (!(error instanceof NotApplicable)) throw error
+        absent = error
+      }
+    }
+    if (!measured) throw absent
   }
   const judge = async (r) => {
     try { await run(r); return { status: 'passou' } } catch (error) {
@@ -396,15 +430,24 @@ export async function check(profile, target) {
   }
   const report = []
   const selected = requirements.filter((r) => r.profile === 'core' || r.profile === profile)
-  for (const r of selected.filter((x) => x.id !== 'CORE-04')) report.push({ id: r.id, level: r.level, text: r.text, ...(await judge(r)) })
-  const { errorsSeen, badErrors } = s.errors() // CORE-04 julga todo erro visto nas outras verificações
+  for (const r of selected.filter((x) => x.id !== 'CORE-04')) report.push({ id: r.id, level: r.level, proof: r.proof.by, text: r.text, ...(await judge(r)) })
+  const { errorsSeen, badErrors, answers } = s.errors() // CORE-04 julga todo erro visto nas outras verificações
   const core04 = requirements.find((r) => r.id === 'CORE-04')
-  report.push({ id: 'CORE-04', level: core04.level, text: core04.text, ...(badErrors.length ? { status: 'falhou', detail: badErrors.join(' | ') } : errorsSeen ? { status: 'passou', detail: `${errorsSeen} erro(s) conferido(s)` } : { status: 'não medido', detail: 'nenhum erro no formato do protocolo apareceu' }) })
+  report.push({
+    id: 'CORE-04', level: core04.level, proof: 'check', text: core04.text,
+    ...(badErrors.length ? { status: 'falhou', detail: badErrors.join(' | ') }
+      : errorsSeen ? { status: 'passou', detail: `${errorsSeen} erro(s) conferido(s)` }
+      : answers ? { status: 'não se aplica', detail: 'nenhuma chamada deste perfil devolveu erro' }
+      : { status: 'não medido', detail: 'nenhuma chamada foi feita' }),
+  })
   const order = new Map(requirements.map((r, i) => [r.id, i]))
   return report.sort((a, b) => order.get(a.id) - order.get(b.id))
 }
 
-export const conforms = (report) => report.every((r) => r.status !== 'falhou') && report.some((r) => r.status === 'passou')
+/** IDs das exigências MUST sem medida, por tipo de prova: `check` (faltou no adaptador) ou `manual` (cabe ao produto). */
+export const pending = (report, proof) => report.filter((r) => r.level === 'MUST' && r.proof === proof && r.status === 'não medido').map((r) => r.id)
+export const verdict = (report) => (report.some((r) => r.status === 'falhou') ? 'não conforme' : pending(report, 'check').length ? 'incompleto' : 'conforme')
+export const conforms = (report) => verdict(report) === 'conforme'
 
 async function main(argv) {
   const option = (name) => { const i = argv.indexOf(`--${name}`); return i < 0 ? undefined : argv[i + 1] }
@@ -417,13 +460,17 @@ async function main(argv) {
   const target = await connect()
   let report
   try { report = await check(profile, target) } finally { await target.close?.() }
-  if (argv.includes('--json')) console.log(JSON.stringify({ protocol: VERSION, line: versionLine(VERSION), profile, conforms: conforms(report), report }, null, 2))
+  const result = verdict(report), left = pending(report, 'check'), manual = pending(report, 'manual')
+  if (argv.includes('--json')) console.log(JSON.stringify({ protocol: VERSION, line: versionLine(VERSION), profile, conforms: conforms(report), verdict: result, pending: left, manual, report }, null, 2))
   else {
     for (const r of report) console.log(`${r.id.padEnd(21)}${r.level.padEnd(8)}${r.status.padEnd(15)}${r.detail ?? ''}`)
     const count = (status) => report.filter((r) => r.status === status).length
     console.log(`\n${profile}: ${count('passou')} passou, ${count('falhou')} falhou, ${count('não se aplica')} não se aplica, ${count('não medido')} não medido`)
+    console.log(`veredito das provas automáticas: ${result}`)
+    if (left.length) console.log(`faltou medir: ${left.join(', ')}`)
+    if (manual.length) console.log(`exigem prova do produto antes de declarar o perfil: ${manual.join(', ')}`)
   }
-  return conforms(report) ? 0 : 1
+  return { conforme: 0, 'não conforme': 1, incompleto: 3 }[result]
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

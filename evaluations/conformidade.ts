@@ -16,7 +16,7 @@ export interface Line {
   status: "passou" | "falhou" | "não se aplica" | "não medido";
   detail?: string;
 }
-const { check } = await import(new URL("../examples/estudio-audiovisual/vendor/protocol-0.1.0/conformance/check.mjs", import.meta.url).href);
+const { check, verdict } = await import(new URL("../examples/estudio-audiovisual/vendor/protocol-0.1.0/conformance/check.mjs", import.meta.url).href);
 type Cause = { correlation_id: string; causation_id: string; hop: number } | undefined;
 
 const callerWith = (url: string, tokens: Record<string, string>) => (name: string, args: Json, { meta, headers, credential = "valid" }: Json) => connect(`${url}/mcp`, tokens[credential]!)(name, args, { meta, headers });
@@ -47,6 +47,9 @@ async function muralTarget(world: World) {
       tool: PUBLISH_TOOL, exclusive: true, args: () => ({ first: video(), second: video() }),
       effects: async () => (await world.muralDb.admin("select count(*)::int as n from mural.posts where organization_id = $1", [organization])).rows[0].n,
     },
+    // O Mural só tem uma ação, e o efeito dela é no próprio banco.
+    otherAction: false,
+    uncertainAction: false,
     producer: { secret: valid.event_secret },
     async captureEvents(options: { failures?: number; cause?: Cause }) {
       const key = options.cause?.causation_id ?? randomUUID();
@@ -87,18 +90,27 @@ async function estudioTarget(world: World) {
         kind: "publicar", agent: "distribuicao", goal: "Publicar o vídeo no produto vinculado", input: { delivery_id: randomUUID(), ...video() }, now: world.deps.now!(),
         ...(cause && afterMessage({ id: cause.causation_id, correlation_id: cause.correlation_id, hop: cause.hop })),
       }));
-      await workOnce({ system: world.deps.system, forOrganization: world.deps.forOrganization, handlers: { publicar: agentsOf(world.deps).publicar! }, now: world.deps.now! });
+      // Todas as tentativas, e não só a primeira: é na repetição que se erra.
+      for (let turn = 0; turn < 5; turn += 1) {
+        const worked = await workOnce({ system: world.deps.system, forOrganization: world.deps.forOrganization, handlers: { publicar: agentsOf(world.deps).publicar! }, now: world.deps.now! });
+        if (worked?.state !== "submitted") break;
+        world.advance(600);
+      }
       const [effect] = await world.rows("select outcome from autonomy.effects where operation = $1", [`${execution.id}/publicar`]);
       return { outcome: effect?.outcome };
     },
   };
 }
 
-export async function conformance(world: World): Promise<{ product: string; profile: string; report: Line[] }[]> {
-  const results = [];
+export async function conformance(world: World): Promise<{ product: string; profile: string; verdict: string; report: Line[] }[]> {
+  const results: { product: string; profile: string; verdict: string; report: Line[] }[] = [];
+  const judge = async (product: string, profile: string, target: unknown) => {
+    const report = (await check(profile, target)) as Line[];
+    results.push({ product, profile, verdict: verdict(report) as string, report });
+  };
   const mural = await muralTarget(world);
-  for (const profile of ["actions-receiver", "events-producer"]) results.push({ product: "mural", profile, report: (await check(profile, mural)) as Line[] });
+  for (const profile of ["actions-receiver", "events-producer"]) await judge("mural", profile, mural);
   mural.close();
-  for (const profile of ["actions-caller", "events-consumer"]) results.push({ product: "estudio", profile, report: (await check(profile, await estudioTarget(world))) as Line[] });
+  for (const profile of ["actions-caller", "events-consumer"]) await judge("estudio", profile, await estudioTarget(world));
   return results;
 }

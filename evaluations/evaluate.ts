@@ -33,13 +33,13 @@ console.log(`\n${count(results, "passou")} passou, ${count(results, "falhou")} f
 const world = await setup();
 const reports = await conformance(world).finally(() => world.close());
 console.log("\nVerificador do DeskLabs Protocol 0.1.0. Cada perfil inclui core.");
-for (const { product, profile, report } of reports) {
-  console.log(`\n${product}, ${profile}: ${count(report, "passou")} passou, ${count(report, "falhou")} falhou, ${count(report, "não se aplica")} não se aplica, ${count(report, "não medido")} não medido`);
+for (const { product, profile, verdict, report } of reports) {
+  console.log(`\n${product}, ${profile}: ${count(report, "passou")} passou, ${count(report, "falhou")} falhou, ${count(report, "não se aplica")} não se aplica, ${count(report, "não medido")} não medido. Provas automáticas: ${verdict}`);
   for (const { id, status, detail } of report) if (status !== "passou") console.log(`  ${id.padEnd(22)}${status.padEnd(15)}${detail ?? ""}`);
 }
 for (const problem of problems) console.error(problem);
 
 writeFileSync(here("resultado.json"), `${JSON.stringify({ quando: new Date().toISOString(), node: process.version, cenarios: results, conformidade: reports }, null, 2)}\n`);
 console.log("\nGravado em evaluations/resultado.json");
-// "não medido" não reprova, mas aparece. Falha reprova.
-process.exitCode = problems.length === 0 && count(results, "falhou") === 0 && results.some((one) => one.status === "passou") && reports.every(({ report }) => count(report, "falhou") === 0) ? 0 : 1;
+// "não medido" num cenário não reprova, mas aparece. No verificador, só falta o que é prova do produto.
+process.exitCode = problems.length === 0 && count(results, "falhou") === 0 && results.some((one) => one.status === "passou") && reports.every(({ verdict }) => verdict === "conforme") ? 0 : 1;

@@ -37,7 +37,7 @@
       "profile": "core",
       "level": "MUST",
       "class": "contrato",
-      "text": "Todo erro segue errors/error.schema.json, com code do catálogo.",
+      "text": "Todo erro segue errors/error.schema.json, com code do catálogo. Ferramenta desklabs_* e ação com contexto nunca devolvem isError sem o erro do protocolo.",
       "proof": {
         "by": "check"
       }
@@ -378,7 +378,7 @@
       "profile": "actions-receiver",
       "level": "MUST",
       "class": "contrato",
-      "text": "Mesma chave com corpo diferente: idempotency_conflict, sem efeito.",
+      "text": "Mesma chave com corpo diferente ou em outra ação: idempotency_conflict, sem efeito e sem recibo.",
       "proof": {
         "by": "check",
         "vectors": "actions"
@@ -455,7 +455,7 @@
       "profile": "actions-receiver",
       "level": "MUST",
       "class": "comprovada",
-      "text": "O recibo é consultado antes de qualquer pré-condição: repetir uma ação que esgota o próprio recurso devolve o recibo, e não indisponível.",
+      "text": "O recibo é consultado antes de qualquer pré-condição, inclusive expires_at: repetir uma ação que esgota o próprio recurso, ou depois do prazo, devolve o recibo, e não indisponível nem expired.",
       "proof": {
         "by": "check",
         "vectors": "actions"
@@ -549,6 +549,28 @@
       }
     },
     {
+      "id": "ACTIONS-RECEIVER-19",
+      "profile": "actions-receiver",
+      "level": "MUST",
+      "class": "contrato",
+      "text": "Recusa que volta com recibo é terminal e fica guardada: a consulta devolve o mesmo recibo. Recusa que não fica guardada volta sem recibo.",
+      "proof": {
+        "by": "check",
+        "vectors": "actions"
+      }
+    },
+    {
+      "id": "ACTIONS-RECEIVER-20",
+      "profile": "actions-receiver",
+      "level": "MUST",
+      "class": "contrato",
+      "text": "Consulta de recibo com chave fora da forma (UUID em minúsculas) é invalid_request, nunca found false.",
+      "proof": {
+        "by": "check",
+        "vectors": "actions"
+      }
+    },
+    {
       "id": "ACTIONS-CALLER-01",
       "profile": "actions-caller",
       "level": "MUST",
@@ -583,7 +605,7 @@
       "profile": "actions-caller",
       "level": "MUST",
       "class": "comprovada",
-      "text": "Sem recibo, sem prova de ausência e sem receptor que honre a chave: não repete e informa unknown.",
+      "text": "Sem recibo, sem ausência definitiva (ACTIONS-CALLER-10) e sem receptor que honre a chave: não repete e informa unknown.",
       "proof": {
         "by": "check"
       }
@@ -638,6 +660,16 @@
       "proof": {
         "by": "manual",
         "how": "Comparação dos dois valores configurados."
+      }
+    },
+    {
+      "id": "ACTIONS-CALLER-10",
+      "profile": "actions-caller",
+      "level": "MUST",
+      "class": "contrato",
+      "text": "Depois de uma resposta perdida, absence_is_proof true só vira not_applied definitivo com o expires_at enviado já vencido e nova consulta feita depois dele. Antes disso, repete com a mesma chave ou informa unknown. Recusa sem recibo na repetição também não encerra a dúvida.",
+      "proof": {
+        "by": "check"
       }
     },
     {

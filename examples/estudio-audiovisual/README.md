@@ -27,7 +27,7 @@ roteiro confere os números: se algo divergir, termina com erro.
 | [`provider.ts`](provider.ts) | o contrato com o provedor de mídia e o simulado |
 | [`common/`](common) | o Protocol no fio, a transação e a cifra. Os dois produtos importam para o exemplo ficar curto |
 | [`world.ts`](world.ts) | monta bancos, processos, vínculo e a rede que perde resposta |
-| `vendor/protocol-0.1.0/` | schemas e verificador do Protocol, copiados do commit `e7d56ed`; `SOMAS` é conferida por teste |
+| `vendor/protocol-0.1.0/` | schemas e verificador do Protocol, copiados do commit `24bb55b`; `SOMAS` é conferida por teste |
 
 ## O contrato com o provedor
 
