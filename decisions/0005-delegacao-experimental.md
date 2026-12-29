@@ -36,6 +36,10 @@ Fica em `executions`, marcada EXPERIMENTAL no código, nos testes e nos document
 
 **Custos:**
 
+- Os passos de banco (`ctx.tx`) de execuções da mesma árvore entram em fila, para delegar e cancelar não se
+  travarem.
+- Quem delegou ou foi delegado não pode ser refeito com `retryExecution`: os filhos são da execução antiga.
+- Acerto de orçamento feito numa fatia depois de `closeSlice` não chega à origem.
 - Um agente não pode delegar a si mesmo uma parte menor. Quem precisar dá outro nome ao papel.
 
 ## Quando rever

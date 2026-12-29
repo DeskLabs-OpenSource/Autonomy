@@ -125,7 +125,8 @@ export async function openSlice(q: Query, input: BudgetRef & { from: string; lim
 
 /**
  * EXPERIMENTAL. Fecha a parte: o limite de origem recebe de volta o que não foi usado. O que ainda
- * estava reservado conta como gasto, e a parte não aceita reserva nova.
+ * estava reservado conta como gasto, e a parte não aceita reserva nova. Limite conhecido: acerto feito na
+ * parte depois disto não chega à origem. Feche só com os gastos da parte já acertados.
  */
 export async function closeSlice(q: Query, input: BudgetRef & { from: string }): Promise<Budget> {
   // A mesma ordem de `openSlice` (origem, depois parte): trancar ao contrário poderia travar as duas.

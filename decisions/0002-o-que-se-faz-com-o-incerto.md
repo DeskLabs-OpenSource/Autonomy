@@ -17,8 +17,17 @@ dúvida como falha em algum caminho.
   a chave, e esse prazo não passou. A repetição usa a mesma chave até quando a ausência está provada, porque
   a primeira chamada ainda pode chegar.
 - Logo depois de perder a resposta, a conferência só serve para achar. Ausência nesse instante não conta.
-- Depois de `not_applied`, a tentativa seguinte leva chave nova: o receptor pode ter guardado a recusa sob a antiga.
-- `applied` é aceito mesmo de quem já perdeu a vez. As outras escritas exigem o token.
+- `not_applied` fala da tentativa, e não da operação. Se uma anterior ficou sem resposta (`in_doubt`), a recusa
+  da seguinte é gravada como `unknown`, com a mesma chave. Conexão recusada na repetição não diz nada da primeira.
+- A dúvida só acaba pela negativa em três casos: uma pessoa disse; o receptor guardou a recusa sob a chave; ou
+  venceu o `expires_at` enviado a um receptor que o respeita, e uma consulta feita depois disso prova a ausência.
+- Depois de `not_applied` da operação, a tentativa seguinte leva chave nova: o receptor pode ter guardado a recusa sob a antiga.
+- `applied` é aceito mesmo de quem já perdeu a vez, e a linha fica com a chave que o causou. As outras escritas
+  exigem o token. O que se souber de outra chave da mesma operação fica em `other_keys`.
+- Pedido sem identidade (`operationFor`): o mesmo corpo, ainda incerto, é a mesma operação. Corpo diferente é
+  operação nova, porque daqui não se distingue texto refeito de outra intenção, e `unresolved` diz o que está
+  pendente naquele lugar. Se outro pedido foi aplicado depois, o mesmo corpo também é novo: devolver o recibo
+  velho diria que se voltou à sexta quando a agenda está na segunda.
 
 ## Alternativas descartadas
 
@@ -34,11 +43,14 @@ dúvida como falha em algum caminho.
 
 **Boas:**
 
-- Nenhum caminho duplica em silêncio.
+- Com receptor que cumpre o que declara, `runEffect` não repete um efeito por conta própria. Os caminhos que
+  ainda podem duplicar deixam rastro: `unresolved`, quando o texto muda na incerteza, e `other_keys`, quando a
+  pessoa disse que não saiu e tinha saído.
 
 **Custos:**
 
 - Com receptor que não respeita chave nem responde consulta, o incerto só sai por uma pessoa. O produto precisa ter essa tela.
+- Recusa na repetição, sem `key_spent` nem prazo respeitado, deixa a operação em `unknown` até alguém conferir.
 - Um receptor que declare garantia que não cumpre leva à duplicação, e daqui não dá para perceber.
 
 ## Quando rever

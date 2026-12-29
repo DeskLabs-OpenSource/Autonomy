@@ -13,7 +13,7 @@ comportamento. **Nenhum produto adotou estes módulos ainda**; o custo de adoç�
 | **Onde aparece** | DeskcommCRM: `lib/agent-engine/edge/crm/send-ledger.ts` grava a intenção antes do envio e resolve a queda do processo, mas não tem estado entre `failed` e `accepted`; o timeout do canal vira falha e gira a chave. DeskVoice: `packages/tools/src/connectors/deskcomm-agenda.ts` distingue `uncertain` e, num ramo ainda fora da `main`, guarda chave e corpo só na memória do processo; `packages/tools/src/tools/send_whatsapp.ts` trata exceção como falha |
 | **Parte universal** | Gravar chave e corpo antes; manter os dois na incerteza; conferir antes de repetir; não tirar conclusão de "não achei" |
 | **Parte do domínio** | O que é a operação, como se chama e se confere o outro lado, quando uma recusa é certa, o que dizer à pessoa |
-| **API mínima** | `runEffect`. Separados, para quem tem laço próprio: `beginEffect`, `settleEffect`. `operationFor` para pedido sem identidade; `listUnknownEffects` e `resolveEffect` para a tela |
+| **API mínima** | `runEffect`. Separados, para quem tem laço próprio: `beginEffect`, `settleEffect`. `operationFor` para pedido sem identidade, que também diz o que está pendente; `listUnknownEffects` e `resolveEffect` para a tela |
 | **Teste isolado** | `test/effects.test.ts`, num banco só com `sql/effects.sql` e um receptor simulado que perde a resposta. O processo morto é um processo de verdade, com SIGKILL |
 | **Custo de adoção** | Baixo. DeskVoice: trocar o mapa em memória da agenda por `operationFor` e `runEffect`, com a ligação passando a abrir transação própria. DeskcommCRM: médio, porque o `send_ledger` também guarda mídia e fronteira de envio, que ficam lá |
 | **Como evolui** | O achado de `check` tem a forma da resposta de `desklabs_get_receipt`. Se o recibo do Protocol mudar, muda aqui |
@@ -26,8 +26,8 @@ comportamento. **Nenhum produto adotou estes módulos ainda**; o custo de adoç�
 | **Onde aparece** | DeskcommCRM: `lib/agent-engine/queue/queue.ts` e `lease-vivo.ts` têm reserva, batida com teto, recolhimento contínuo e aviso na mesma instrução; em regra não retomam por passo. DeskVoice: `packages/core/src/queue.ts` e `apps/routines/src/runner.ts` não têm reserva com prazo, recolhem só na partida, e o próprio comentário aponta o conserto |
 | **Parte universal** | Reserva com token; tentativa contada ao pegar; adiar diferente de falhar; passo gravado; parar à espera de alguém; pendência na transação da morte |
 | **Parte do domínio** | Os passos, o que é urgente, quem recebe a pendência, a regra de "um por contato", o que fazer com organização suspensa |
-| **API mínima** | `submitExecution` e `workOnce`. No handler: `step`, `tx`, `waitFor`. Fora dele: `provideInput`, `cancelExecution`, `listPendingItems` |
-| **Teste isolado** | `test/executions.test.ts`, num banco só com `sql/executions.sql`: quinze conexões disputando, relógio injetado, trabalhador morto com SIGKILL, posse roubada no meio do passo |
+| **API mínima** | `submitExecution` e `workOnce`. No handler: `step`, `effect`, `tx`, `waitFor`, `cancel`. Fora dele: `provideInput`, `cancelExecution`, `retryExecution`, `listPendingItems`, `externalState` |
+| **Teste isolado** | `test/executions.test.ts`, num banco só com `sql/executions.sql`: quinze conexões disputando, relógio injetado, trabalhador morto com SIGKILL, posse roubada no meio do passo, transação pendurada. `ctx.effect` tem o seu, `test/effect-step.test.ts`, com os dois módulos que une |
 | **Custo de adoção** | Médio no DeskVoice: uma rotina por vez pode passar para a tabela nova, com as duas filas convivendo. Alto no DeskcommCRM: a fila dele tem exclusão por contato e prioridade, que aqui estão adiadas; hoje não se recomenda trocar |
 | **Como evolui** | Exclusão por chave é a próxima peça provável. O formato de `execution_steps` é o que mais precisa de cuidado: trocar o nome de um passo com execuções vivas faz o passo rodar de novo |
 
@@ -47,7 +47,7 @@ duas vezes na linha, porque aqui isso é recusado.
 | **Parte universal** | Conteúdo inteiro com hash; prazo conferido ao decidir e ao gastar; uso único; sem resposta é não |
 | **Parte do domínio** | O que precisa de aprovação, quem pode dar, como avisar, como a tela explica o conteúdo |
 | **API mínima** | `requestApproval`, `decideApproval`, `consumeApproval`. De apoio: `listPendingApprovals`, `expireApprovals`, `cancelApproval` |
-| **Teste isolado** | `test/approvals.test.ts`: dez consumos simultâneos, um caractere trocado, relógio um segundo depois, e tentativa de trocar o conteúdo direto no banco |
+| **Teste isolado** | `test/approvals.test.ts`: dez consumos simultâneos, um caractere trocado, relógio um segundo depois, e tentativa de trocar o conteúdo, a decisão e o uso direto no banco |
 | **Custo de adoção** | Baixo para ação nova. No DeskVoice, a tela precisa mostrar o conteúdo inteiro e mandar o `content_hash` de volta, e o padrão "aprovar sem resposta" deixa de existir. No DeskcommCRM, a invalidação por mudança de contexto continua lá: quem muda o contexto chama `cancelApproval` |
 | **Como evolui** | Aprovar um conjunto (até tal valor, tal número de vezes) é pedido provável e muda o sentido de "uso único": seria outra função |
 

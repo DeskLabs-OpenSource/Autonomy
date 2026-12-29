@@ -18,6 +18,8 @@ não ver nada diferente.
 
 O nome identifica o passo. Repetido na mesma execução, é erro.
 
+Efeito externo é um passo próprio, `ctx.effect`: veja a [0006](0006-efeito-como-passo-e-refazer.md).
+
 ## Alternativas descartadas
 
 | Alternativa | Por que não |
