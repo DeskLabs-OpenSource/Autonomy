@@ -84,7 +84,9 @@ export async function createTestDb(modules: Module[]): Promise<TestDb> {
     url: (role) => urlFor(`autonomy_test_${role}`),
     async close() {
       await Promise.all([app.end(), system.end(), admin.end()]);
-      await withClient(ADMIN_URL!, (client) => client.query(`drop database if exists ${name} with (force)`));
+      // Sem `force`: `pool.end` volta antes de o servidor soltar a conexão, e derrubá-la ali vira erro no teste. O
+      // `drop` comum espera até 5 s por elas, e falha se alguma conexão ficou aberta de verdade.
+      await withClient(ADMIN_URL!, (client) => client.query(`drop database if exists ${name}`));
     },
   };
 }
