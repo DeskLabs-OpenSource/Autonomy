@@ -1,4 +1,4 @@
-import { runEffect, type Effect, type RunEffectRequest } from "./effects.ts";
+import { runEffect, type RunEffectRequest } from "./effects.ts";
 import {
   claimExecution,
   completeExecution,
@@ -17,7 +17,7 @@ import {
   type ExecutionState,
   type Lease,
 } from "./executions.ts";
-import { AutonomyError, canonicalJson, messageOf, requireText, storableJson, type Outcome, type Query, type Transact } from "./shared.ts";
+import { AutonomyError, messageOf, requireText, storableJson, type Outcome, type Query, type Transact } from "./shared.ts";
 
 /** `answered` quer dizer que alguém respondeu, e não que aprovou: a decisão está em `value`. */
 export type Answer = { answered: true; value: any } | { answered: false };
@@ -156,13 +156,6 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
   };
   /** O que os efeitos de `effect` já deram. Se algum ficou em aberto, o banco troca por `unknown` no fim. */
   const knownOutcome = (): Outcome => (effects.includes("applied") ? "applied" : "not_applied");
-  const requireBody = (name: string, body: unknown): void => {
-    try {
-      canonicalJson(body);
-    } catch (error) {
-      throw new AutonomyError("invalid_request", `${name}: ${messageOf(error)}`, "after_fix", knownOutcome());
-    }
-  };
   /** O efeito tem desfecho conhecido: já não impede a execução de terminar. */
   const close = (q: Query, name: string) => q("update autonomy.executions set open_effects = array_remove(open_effects, $3) where id = $1 and lease_token = $2", [lease.id, lease.token, name]);
   /** Uma espera: devolve o que já se sabe, ou para a execução até haver o que saber. */
@@ -199,19 +192,20 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
       // O prefixo diz a `retryExecution` que passo é efeito: a recusa de um efeito não é aproveitada.
       const key = `effect:${name}`;
       use(key);
-      const done = (await tx(async (q) => {
-        const kept = await enter(q, key, name);
-        // Na transação que abre a dúvida: corpo inválido a desfaz, porque nada saiu, e deixa a que já existia.
-        if (!kept) requireBody(name, request.body);
-        return kept;
-      })) as { output: EffectOutcome } | undefined;
+      const done: { output: EffectOutcome } | undefined = await tx((q) => enter(q, key, name));
       if (done) return effects.push(done.output.outcome), done.output;
-      let refused = false;
-      const authorize = async (q: Query, effect: Effect): Promise<void> => request.authorize?.(q, effect).catch((error) => ((refused = true), Promise.reject(error)));
-      const { outcome, effect, in_progress, retryable } = await runEffect(tx, { ...request, authorize, operation: request.operation ?? `${execution.operation_id}/${name}`, ...at() }).catch(async (error) => {
-        // Sem autorização, nada foi gravado nem enviado: não há dúvida a guardar.
-        if (refused) await tx((q) => close(q, name));
-        throw error;
+      const operation = request.operation ?? `${execution.operation_id}/${name}`;
+      const { outcome, effect, in_progress, retryable } = await runEffect(tx, { ...request, operation, ...at() }).catch(async (error) => {
+        // Pedido inválido ou sem autorização: a linha do efeito não chegou a existir, ou segue recusada. Nada saiu
+        // agora, e não há dúvida a guardar, a não ser a que uma tentativa anterior já tinha deixado.
+        const nothingSent = await tx(async (q) => {
+          const { rows } = await q("select outcome from autonomy.effects where organization_id = autonomy.current_organization() and operation = $1", [operation]);
+          const sure = rows[0] ? rows[0].outcome === "not_applied" : !execution.open_effects.includes(name);
+          if (sure) await close(q, name);
+          return sure;
+        });
+        if (!nothingSent || !(error instanceof AutonomyError)) throw error;
+        throw new AutonomyError(error.code, `${name}: ${error.message}`, error.retry, error.outcome ?? knownOutcome());
       });
       if (in_progress) return stop((q) => deferExecution(q, lease, { until: effect.flight_expires_at!, reason: `${name}: another attempt is still in flight`, ...at() }));
       const reason = effect.reason ?? "no reason given";

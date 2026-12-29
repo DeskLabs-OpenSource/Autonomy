@@ -4,7 +4,7 @@ import { after, before, beforeEach, test } from "node:test";
 import { beginEffect, listUnknownEffects, resolveEffect, type SendResult } from "../src/effects.ts";
 import { claimExecution, getExecution, listPendingItems, provideInput, retryExecution, submitExecution, type Execution, type RootExecution } from "../src/executions.ts";
 import type { Transact } from "../src/shared.ts";
-import { workOnce, type Handler } from "../src/worker.ts";
+import { workOnce, type EffectStep, type Handler } from "../src/worker.ts";
 import { createTestDb, newOrganization, seconds, type TestDb } from "./db.ts";
 
 let db: TestDb;
@@ -85,6 +85,12 @@ test("sem autorização não há dúvida: nada saiu", async () => {
   const id = await submit({ max_attempts: 1 });
   await work((ctx) => ctx.effect("avisar", { body: 1, authorize: () => Promise.reject(new Error("sem aprovação")), send: () => assert.fail("não pode sair") }));
   assert.deepEqual(await get(id).then((one) => [one.state, one.error, one.open_effects]), ["failed", "sem aprovação", []]);
+
+  // Recusada a primeira, o conteúdo novo pede autorização de novo: a linha antiga diz `not_applied`, e não dúvida.
+  const second = await submit({ max_attempts: 2 });
+  await work((ctx) => ctx.effect("avisar", { body: 1, send: async () => ({ outcome: "not_applied", reason: "fora do ar", retryable: true }) }));
+  assert.equal(await work((ctx) => ctx.effect("avisar", { body: 2, authorize: () => Promise.reject(new Error("sem aprovação")), send: () => assert.fail("não pode sair") }), 10), "failed");
+  assert.deepEqual((await get(second)).open_effects, []);
 });
 
 test("refazer a que falhou não cobra de novo, e aproveita o que a pessoa conferiu", async () => {
@@ -147,15 +153,19 @@ test("refazer o que uma regra encerrou com pendência pergunta de novo e não re
   await assert.rejects(org((q) => retryExecution(q, { id: denied, by: "pessoa:1" })), { code: "invalid_request" }, "uma pessoa decidiu: não se refaz");
 });
 
-test("corpo inválido não abre dúvida, e não apaga a que já existia", async () => {
-  const id = await submit({ max_attempts: 1 });
-  assert.equal(await work((ctx) => ctx.effect("avisar", { body: Number.NaN, send: () => assert.fail("não pode sair") })), "failed");
-  assert.deepEqual(await get(id).then((one) => [one.outcome, one.open_effects]), ["not_applied", []]);
+test("pedido inválido não abre dúvida, e não apaga a que já existia", async () => {
+  const fail = () => assert.fail("não pode sair");
+  const invalid: Partial<EffectStep>[] = [{ body: Number.NaN }, { flight_seconds: 0 }, { flight_seconds: 1.5 }, { operation: "" }];
+  for (const wrong of invalid) {
+    const id = await submit({ max_attempts: 1 });
+    assert.equal(await work((ctx) => ctx.effect("avisar", { body: 1, send: fail, ...wrong })), "failed");
+    assert.deepEqual(await get(id).then((one) => [one.outcome, one.open_effects]), ["not_applied", []], JSON.stringify(wrong));
 
-  const doubtful = await submit({ max_attempts: 2 });
-  await work((ctx) => ctx.effect("avisar", { body: 1, send: timeout }));
-  assert.equal(await work((ctx) => ctx.effect("avisar", { body: Number.NaN, send: () => assert.fail("não pode sair") }), 10), "failed");
-  assert.deepEqual(await get(doubtful).then((one) => [one.outcome, one.open_effects]), ["unknown", ["avisar"]]);
+    const doubtful = await submit({ max_attempts: 2 });
+    await work((ctx) => ctx.effect("avisar", { body: 1, send: timeout }));
+    assert.equal(await work((ctx) => ctx.effect("avisar", { body: 1, send: fail, ...wrong }), 10), "failed");
+    assert.deepEqual(await get(doubtful).then((one) => [one.outcome, one.open_effects]), ["unknown", ["avisar"]], JSON.stringify(wrong));
+  }
 });
 
 test("um passo com o nome interno de um efeito é recusado, e o efeito não é pulado em silêncio", async () => {
