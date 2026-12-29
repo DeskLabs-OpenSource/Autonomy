@@ -42,6 +42,19 @@ create table autonomy.approvals (
 );
 create index approvals_pending_idx on autonomy.approvals (organization_id, expires_at) where state = 'pending';
 
+-- Decisão não muda e uso não volta, nem com um `update` à mão. Só o aprovado e não gasto pode ser revogado.
+create function autonomy.approvals_before_update() returns trigger language plpgsql as $$
+begin
+  if old.state in ('denied', 'expired', 'canceled') or old.consumed_at is not null
+     or (old.state = 'approved' and (new.state not in ('approved', 'canceled') or (new.decided_at, new.decided_by) is distinct from (old.decided_at, old.decided_by))) then
+    raise exception 'approval % is already %', old.id, case when old.consumed_at is null then old.state else 'consumed' end using errcode = 'object_not_in_prerequisite_state';
+  end if;
+  return new;
+end
+$$;
+create trigger approvals_before_update before update on autonomy.approvals
+  for each row execute function autonomy.approvals_before_update();
+
 alter table autonomy.approvals enable row level security;
 alter table autonomy.approvals force row level security;
 create policy organization_isolation on autonomy.approvals

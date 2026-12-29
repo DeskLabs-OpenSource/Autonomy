@@ -100,6 +100,26 @@ test("o banco não deixa trocar o conteúdo, esticar o prazo nem nascer aprovado
   }
 });
 
+test("decisão e uso não voltam atrás, nem com update à mão", async () => {
+  const org = db.forOrganization(newOrganization());
+  const change = (id: string, set: string) => org((q) => q(`update autonomy.approvals set ${set} where id = $1`, [id]));
+  const denied = await ask(org);
+  await org((q) => decideApproval(q, { id: denied.id, content_hash: denied.content_hash, decision: "denied", decided_by: "pessoa:1", now: T0 }));
+  await assert.rejects(change(denied.id, "state = 'approved'"), { code: "55000" });
+  const used = await ask(org);
+  await assert.rejects(change(used.id, "state = 'approved', decided_at = now(), decided_by = requested_by"), { code: "23514" }, "quem pede não aprova");
+  await approve(org, used);
+  await assert.rejects(change(used.id, "state = 'pending'"), { code: "55000" });
+  await assert.rejects(change(used.id, "decided_by = 'pessoa:2'"), { code: "55000" });
+  await consume(org, used.id);
+  await assert.rejects(change(used.id, "consumed_at = null, consumed_by = null"), { code: "55000" });
+});
+
+test("sem filtro na consulta, o banco ainda esconde a aprovação de outra organização", async () => {
+  await ask(db.forOrganization(newOrganization()));
+  assert.equal((await db.forOrganization(newOrganization())((q) => q("select 1 from autonomy.approvals"))).rows.length, 0);
+});
+
 test("a fila mostra só o que ainda pode ser decidido", async () => {
   const org = db.forOrganization(newOrganization());
   await ask(org);

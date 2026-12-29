@@ -85,7 +85,8 @@ export async function decideApproval(
 
 /**
  * Gasta a aprovação para o conteúdo que vai rodar AGORA. Só `ok: true` autoriza; qualquer outra
- * resposta é não. De duas chamadas simultâneas, uma ganha. Chame na mesma transação que reserva o efeito.
+ * resposta é não. De duas chamadas simultâneas, uma ganha. Chame antes do efeito, de forma durável: em
+ * `authorize` de `runEffect`, que é a transação da chave, ou num `ctx.tx` anterior da mesma execução.
  */
 export async function consumeApproval(
   q: Query,
