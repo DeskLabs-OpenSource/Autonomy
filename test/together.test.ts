@@ -70,7 +70,8 @@ test("pedir, aprovar, reservar, publicar uma vez e registrar", async () => {
     if (done.outcome !== "applied") throw new AutonomyError("publish_refused", done.reason);
     return "publicado";
   };
-  const work = (after = 0) => workOnce({ system: db.system, forOrganization: db.forOrganization, handlers: { publicar: publish }, now: () => seconds(new Date(), after) });
+  // Sem `after`, vale o relógio do banco: o deste processo corta os microssegundos e pode ficar atrás dele.
+  const work = (after = 0) => workOnce({ system: db.system, forOrganization: db.forOrganization, handlers: { publicar: publish }, ...(after > 0 && { now: () => seconds(new Date(), after) }) });
 
   await org((q) => setBudget(q, { ...budget, limit: 100 }));
   const { execution } = await org((q) => submitExecution(q, { kind: "publicar", agent: "editor", goal: "publicar o vídeo" }));
