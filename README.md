@@ -82,7 +82,8 @@ await workOnce({ system, forOrganization, handlers }); // chame em laço; nextWa
 ```
 
 `ctx.reject` só cabe se nada foi feito fora do produto até ali. O fluxo inteiro, com os cinco módulos
-juntos, está em [`test/together.test.ts`](test/together.test.ts) e roda na CI.
+juntos, está em [`test/together.test.ts`](test/together.test.ts) e roda na CI. Quem termina sem ter feito o que
+o objetivo pedia usa `ctx.finishWithoutEffect`, para o desfecho sair `not_applied`.
 
 ## Adotar, um módulo de cada vez
 
@@ -106,6 +107,12 @@ Comece por `effects` no caminho que mais dói: uma chamada externa que hoje trat
 - **Guarda e apagamento são do produto.** A aplicação não recebe `delete`. Guarde ponteiro, e não dado
   pessoal, em `events`; o corpo em `effects` some quando o efeito se resolve, e o recibo fica.
 - **A API pode mudar** enquanto for 0.y. Fixe a versão.
+
+## Ver funcionando
+
+`npm run demo` conta, no terminal, a história de um [estúdio audiovisual](examples/estudio-audiovisual) que usa os
+cinco módulos, morre no meio e conversa com um segundo produto. `npm run evaluate` roda os
+[trinta cenários](evaluations) sobre ele. Os agentes do exemplo são funções fixas, sem modelo de linguagem.
 
 ## Mais
 
