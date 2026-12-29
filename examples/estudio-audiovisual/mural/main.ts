@@ -10,4 +10,6 @@ const app = new pg.Pool({ connectionString: APP_URL });
 const deps: MuralDeps = { system: transact(new pg.Pool({ connectionString: SYSTEM_URL })), forOrganization: (id) => transact(app, id), installation_id: INSTALLATION_ID!, key: SECRET_KEY! };
 const { url } = await serve(muralRoutes(deps), Number(PORT ?? 0));
 console.log(url);
+// Quem subiu o processo morreu: não fica um órfão rodando.
+process.stdin.resume().once("end", () => process.exit());
 for (;;) if (!(await deliverOne(deps, Number(RETRY_MS ?? 1000)).catch((error) => (console.error(error), false)))) await sleep(50);

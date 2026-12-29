@@ -16,6 +16,8 @@ const deps: EstudioDeps = {
 };
 const { url } = await serve(estudioRoutes(deps), Number(PORT ?? 0));
 console.log(url);
+// Quem subiu o processo morreu: não fica um órfão rodando.
+process.stdin.resume().once("end", () => process.exit());
 const options = { system: deps.system, forOrganization: deps.forOrganization, handlers: agentsOf(deps), lease_seconds: Number(LEASE_SECONDS ?? 60) };
 // Dois trabalhadores: a narrativa e os recursos visuais andam ao mesmo tempo.
 const loop = async (): Promise<never> => {

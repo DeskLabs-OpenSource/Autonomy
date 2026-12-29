@@ -49,7 +49,7 @@ export interface Running {
 }
 /** Sobe `main.ts` de um dos produtos. Só recebe o ambiente que lhe cabe: nem o banco do outro, nem o de administração. */
 export async function start(product: "estudio" | "mural", env: Record<string, string>): Promise<Running> {
-  const child = spawn(process.execPath, [fileURLToPath(new URL(`${product}/main.ts`, import.meta.url))], { env: { PATH: process.env.PATH!, ...env }, stdio: ["ignore", "pipe", "inherit"] });
+  const child = spawn(process.execPath, [fileURLToPath(new URL(`${product}/main.ts`, import.meta.url))], { env: { PATH: process.env.PATH!, ...env }, stdio: ["pipe", "pipe", "inherit"] });
   const died = new Promise<void>((resolve) => child.once("exit", () => resolve()));
   const url = await Promise.race([
     new Promise<string>((resolve) => createInterface({ input: child.stdout! }).once("line", resolve)),
