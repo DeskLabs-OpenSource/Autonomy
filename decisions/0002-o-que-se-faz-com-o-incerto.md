@@ -6,8 +6,8 @@
 
 ## Contexto
 
-Timeout, conexão caída e processo morto não dizem se o efeito aconteceu. Os dois produtos já trataram essa
-dúvida como falha em algum caminho.
+Timeout, conexão caída e processo morto não dizem se o efeito aconteceu. Sem um estado para essa
+dúvida, ela acaba registrada como falha.
 
 ## Decisão
 

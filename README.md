@@ -4,8 +4,14 @@ Cinco módulos pequenos para um produto trabalhar sozinho sem mentir sobre o que
 execuções duráveis, aprovações, orçamento e registro de eventos. Rodam no Postgres do próprio produto,
 dentro das transações dele.
 
-**Estado: 0.1.0, experimental.** Testado contra Postgres 17 de verdade, com concorrência e processo
-morto. Nenhum produto o adotou ainda, e o pacote não é publicado.
+**Estado: 0.1.0, experimental.** A API pode mudar em 0.2. O pacote não está no npm: o caminho está em
+[Como adotar hoje](#como-adotar-hoje).
+
+| Medido, na CI e num servidor à parte | Não medido |
+|---|---|
+| Postgres 16 e 17 de verdade, com conexões simultâneas e processo morto com SIGKILL | Uso em produto: **nenhum adotou** |
+| Trinta e um cenários num [demonstrador](examples/estudio-audiovisual), com um segundo produto em outro processo | Carga, árvores largas, meses de dados |
+| Cada regra quebrada de propósito, e o teste dela caindo | Modelo de linguagem: os agentes do demonstrador são funções fixas |
 
 ## O que resolve
 
@@ -130,19 +136,20 @@ versão e desfecho na transação de qualquer fim, inclusive prazo vencido e can
 
 ## Como adotar hoje
 
-O pacote não é publicado, e `dist/` não vai no repositório. O caminho é um arquivo fechado dentro do produto:
+O pacote não está no npm, e `dist/` não vai no repositório. O caminho é um arquivo fechado dentro do produto. Só
+precisa de Node 22 e pnpm 9, sem conta nem credencial:
 
 ```sh
-pnpm install && pnpm pack          # aqui: compila e gera desklabs-autonomy-0.1.0.tgz
+git clone --branch v0.1.0 https://github.com/DeskLabs-OpenSource/Autonomy.git && cd Autonomy
+pnpm install && pnpm pack          # compila e gera desklabs-autonomy-0.1.0.tgz
 # no produto: guarde o arquivo em vendor/ e versione
 pnpm add ./vendor/desklabs-autonomy-0.1.0.tgz   # o lockfile guarda a soma e recusa arquivo trocado
 ```
 
 Anote ao lado o commit de origem (`git rev-parse HEAD`). Atualizar é gerar outro arquivo e comparar `sql/`.
 
-- **Condição.** A licença é MIT, mas este repositório ainda é privado: pôr o arquivo num produto público
-  publica o código. Isso é decisão do dono, e não de quem adota.
-- **Postgres 16 no mínimo.** Só o 17 foi exercitado.
+- **Licença.** MIT: o arquivo leva o `LICENSE`, que precisa seguir junto.
+- **Postgres 16 no mínimo.**
 - **Quem roda a migration** precisa poder criar papel, por causa de `autonomy_app`.
 - **Ordem.** Os arquivos de módulo não dependem um do outro. Só `executions-events.sql` vem depois de
   `executions.sql` e `events.sql`. `ctx.effect` precisa de `effects.sql` e `executions.sql`.
@@ -163,7 +170,7 @@ Comece por `effects` no caminho que mais dói: uma chamada externa que hoje trat
 
 ## O que custa
 
-- **Postgres 16 ou mais novo**, por causa do `with inherit true`. Só o 17 foi exercitado.
+- **Postgres 16 ou mais novo**, por causa do `with inherit true`.
 - **Transação de verdade.** Cliente que fala com o banco por HTTP, sem transação, não serve.
 - **A organização na sessão**, em `app.organization_id`. Quem isola de outro jeito precisa ligar os dois.
 - **O trabalho vira passos com nome.** O handler roda do começo a cada retomada, então tudo o que não é
@@ -177,12 +184,13 @@ Comece por `effects` no caminho que mais dói: uma chamada externa que hoje trat
 
 ## Ver funcionando
 
-`npm run demo` conta, no terminal, a história de um [estúdio audiovisual](examples/estudio-audiovisual) que usa os
-cinco módulos, morre no meio e conversa com um segundo produto. `npm run evaluate` roda os
+Com o Postgres descartável de [`CONTRIBUTING.md`](CONTRIBUTING.md), `pnpm demo` conta, no terminal, a história de um [estúdio audiovisual](examples/estudio-audiovisual) que usa os
+cinco módulos, morre no meio e conversa com um segundo produto. `pnpm evaluate` roda os
 [trinta e um cenários](evaluations) sobre ele. Os agentes do exemplo são funções fixas, sem modelo de linguagem.
 
 ## Mais
 
 [`docs/extracoes.md`](docs/extracoes.md): de onde veio cada módulo e o que é dele. [`docs/adiados.md`](docs/adiados.md):
 o que ficou de fora e o que faria entrar. [`decisions/`](decisions): por que é assim.
-[`CONTRIBUTING.md`](CONTRIBUTING.md): rodar e mudar. Licença [MIT](LICENSE).
+[`CONTRIBUTING.md`](CONTRIBUTING.md): rodar e mudar. [`CHANGELOG.md`](CHANGELOG.md): o que muda em cada versão.
+[`SECURITY.md`](SECURITY.md): relatar falha. Licença [MIT](LICENSE).

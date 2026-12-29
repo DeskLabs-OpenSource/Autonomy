@@ -6,8 +6,8 @@
 
 ## Contexto
 
-Uma execução pode falhar por erro do handler, por reserva vencida e por prazo. Nos produtos, cada caminho
-escrevia o próprio aviso, e algum ficava sem.
+Uma execução pode falhar por erro do handler, por reserva vencida e por prazo. Se cada caminho
+escreve o próprio aviso, algum fica sem.
 
 ## Decisão
 
