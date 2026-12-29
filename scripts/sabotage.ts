@@ -95,6 +95,7 @@ const CASES: Sabotage[] = [
   { file: "src/budget.ts", find: "const used = slice.spent + slice.reserved;", replace: "const used = slice.spent;", test: "budget", falls: "a parte do filho sai" },
   // events
   { file: "sql/events.sql", find: "grant select, insert on autonomy.events to autonomy_app;", replace: "grant all on autonomy.events to autonomy_app;", test: "events", falls: "a aplicação não altera nem apaga" },
+  { file: "src/worker.ts", find: "      use(key);\n      const done", replace: "      const done", test: "effect-step", falls: "um passo com o nome interno de um efeito" },
   { file: "src/shared.ts", find: "if (hop > max)", replace: "if (false)", test: "events", falls: "acima do teto de saltos" },
 ];
 

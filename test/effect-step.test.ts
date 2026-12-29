@@ -157,3 +157,14 @@ test("corpo inválido não abre dúvida, e não apaga a que já existia", async 
   assert.equal(await work((ctx) => ctx.effect("avisar", { body: Number.NaN, send: () => assert.fail("não pode sair") }), 10), "failed");
   assert.deepEqual(await get(doubtful).then((one) => [one.outcome, one.open_effects]), ["unknown", ["avisar"]]);
 });
+
+test("um passo com o nome interno de um efeito é recusado, e o efeito não é pulado em silêncio", async () => {
+  const id = await submit({ max_attempts: 1 });
+  let sent = 0;
+  const state = await work(async (ctx) => {
+    await ctx.step("effect:avisar", async () => ({ outcome: "applied" }));
+    await ctx.effect("avisar", { body: 1, send: async () => ((sent += 1), { outcome: "applied" }) });
+  });
+  assert.deepEqual([state, sent], ["failed", 0]);
+  assert.match((await get(id)).error ?? "", /used twice/);
+});

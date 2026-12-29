@@ -198,6 +198,7 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
       use(name);
       // O prefixo diz a `retryExecution` que passo é efeito: a recusa de um efeito não é aproveitada.
       const key = `effect:${name}`;
+      use(key);
       const done = (await tx(async (q) => {
         const kept = await enter(q, key, name);
         // Na transação que abre a dúvida: corpo inválido a desfaz, porque nada saiu, e deixa a que já existia.
