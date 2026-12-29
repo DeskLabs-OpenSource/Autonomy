@@ -146,3 +146,14 @@ test("refazer o que uma regra encerrou com pendência pergunta de novo e não re
   assert.equal(await work((ctx) => ctx.cancel("a pessoa negou")), "canceled");
   await assert.rejects(org((q) => retryExecution(q, { id: denied, by: "pessoa:1" })), { code: "invalid_request" }, "uma pessoa decidiu: não se refaz");
 });
+
+test("corpo inválido não abre dúvida, e não apaga a que já existia", async () => {
+  const id = await submit({ max_attempts: 1 });
+  assert.equal(await work((ctx) => ctx.effect("avisar", { body: Number.NaN, send: () => assert.fail("não pode sair") })), "failed");
+  assert.deepEqual(await get(id).then((one) => [one.outcome, one.open_effects]), ["not_applied", []]);
+
+  const doubtful = await submit({ max_attempts: 2 });
+  await work((ctx) => ctx.effect("avisar", { body: 1, send: timeout }));
+  assert.equal(await work((ctx) => ctx.effect("avisar", { body: Number.NaN, send: () => assert.fail("não pode sair") }), 10), "failed");
+  assert.deepEqual(await get(doubtful).then((one) => [one.outcome, one.open_effects]), ["unknown", ["avisar"]]);
+});

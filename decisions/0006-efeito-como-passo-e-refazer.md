@@ -24,6 +24,7 @@ não havia como refazer uma execução que falhou sem repetir os efeitos dela.
   final da antiga não muda. Vale para `failed` e para `canceled` com `needs_person`. Efeito recusado e espera
   vencida não são copiados: copiar a recusa faria a refeita falhar sem enviar nada. Por isso o passo de efeito
   é gravado como `effect:<nome>`, assim como a espera é `input:<nome>`.
+- Corpo que não é JSON é recusado na transação que abriria a dúvida: nada saiu, e nada fica em aberto.
 - O fim por regra é `canceled`, com pendência quando ninguém decidiu. `failed` fica para defeito.
 
 ## Alternativas descartadas

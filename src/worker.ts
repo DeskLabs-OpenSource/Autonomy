@@ -17,7 +17,7 @@ import {
   type ExecutionState,
   type Lease,
 } from "./executions.ts";
-import { AutonomyError, messageOf, requireText, storableJson, type Outcome, type Query, type Transact } from "./shared.ts";
+import { AutonomyError, canonicalJson, messageOf, requireText, storableJson, type Outcome, type Query, type Transact } from "./shared.ts";
 
 /** `answered` quer dizer que alguém respondeu, e não que aprovou: a decisão está em `value`. */
 export type Answer = { answered: true; value: any } | { answered: false };
@@ -154,6 +154,15 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
     // O mesmo valor que a retomada vai ler: quem usa o resultado não vê diferença entre as duas.
     return JSON.parse(text);
   };
+  /** O que os efeitos de `effect` já deram. Se algum ficou em aberto, o banco troca por `unknown` no fim. */
+  const knownOutcome = (): Outcome => (effects.includes("applied") ? "applied" : "not_applied");
+  const requireBody = (name: string, body: unknown): void => {
+    try {
+      canonicalJson(body);
+    } catch (error) {
+      throw new AutonomyError("invalid_request", `${name}: ${messageOf(error)}`, "after_fix", knownOutcome());
+    }
+  };
   /** O efeito tem desfecho conhecido: já não impede a execução de terminar. */
   const close = (q: Query, name: string) => q("update autonomy.executions set open_effects = array_remove(open_effects, $3) where id = $1 and lease_token = $2", [lease.id, lease.token, name]);
   /** Uma espera: devolve o que já se sabe, ou para a execução até haver o que saber. */
@@ -189,7 +198,12 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
       use(name);
       // O prefixo diz a `retryExecution` que passo é efeito: a recusa de um efeito não é aproveitada.
       const key = `effect:${name}`;
-      const done = (await tx((q) => enter(q, key, name))) as { output: EffectOutcome } | undefined;
+      const done = (await tx(async (q) => {
+        const kept = await enter(q, key, name);
+        // Na transação que abre a dúvida: corpo inválido a desfaz, porque nada saiu, e deixa a que já existia.
+        if (!kept) requireBody(name, request.body);
+        return kept;
+      })) as { output: EffectOutcome } | undefined;
       if (done) return effects.push(done.output.outcome), done.output;
       let refused = false;
       const authorize = async (q: Query, effect: Effect): Promise<void> => request.authorize?.(q, effect).catch((error) => ((refused = true), Promise.reject(error)));
@@ -233,7 +247,7 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
     defer: (input) => stop((q) => deferExecution(q, lease, { ...input, ...at() })),
     reject: (reason) => stop((q) => rejectExecution(q, lease, { reason, ...at() })),
     finishWithoutEffect: (result) => stop((q) => completeExecution(q, lease, { result, outcome: "not_applied", ...at() })),
-    cancel: (reason, { needs_person = false } = {}) => stop((q) => confirmCancel(q, lease, { reason, needs_person, outcome: effects.includes("applied") ? "applied" : "not_applied", ...at() })),
+    cancel: (reason, { needs_person = false } = {}) => stop((q) => confirmCancel(q, lease, { reason, needs_person, outcome: knownOutcome(), ...at() })),
   };
 
   // Uma batida que falha por causa do banco não derruba o trabalho: a próxima tenta de novo, e a posse

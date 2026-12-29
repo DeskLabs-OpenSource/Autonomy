@@ -71,6 +71,7 @@ const CASES: Sabotage[] = [
   { file: "src/executions.ts", find: "not (name like 'effect:%' and", replace: "not (", test: "effect-step", falls: "refazer envia de novo o efeito recusado" },
   { file: "src/executions.ts", find: '!(ended.state === "canceled" && ended.needs_person)', replace: "true", test: "effect-step", falls: "refazer o que uma regra encerrou" },
   { file: "src/executions.ts", find: 'ended.state === "canceled" && ended.needs_person', replace: 'ended.state === "canceled"', test: "effect-step", falls: "refazer o que uma regra encerrou" },
+  { file: "src/worker.ts", find: "if (!kept) requireBody(name, request.body);", replace: "", test: "effect-step", falls: "corpo inválido não abre dúvida" },
   { file: "src/worker.ts", find: "if (refused) await", replace: "if (false) await", test: "effect-step", falls: "sem autorização não há dúvida" },
   { file: "src/worker.ts", find: "request.operation ?? `${execution.operation_id}/", replace: "request.operation ?? `${execution.id}/", test: "effect-step", falls: "refazer a que falhou não cobra" },
   { file: "sql/executions.sql", find: "or open_effects = '{}')", replace: "or true)", test: "effect-step", falls: "quem engole a dúvida" },
