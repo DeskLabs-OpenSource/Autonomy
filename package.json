@@ -29,13 +29,18 @@
     "build": "tsc -p tsconfig.build.json",
     "prepare": "pnpm build",
     "test": "node --test \"test/*.test.ts\"",
-    "sabotage": "node scripts/sabotage.ts",
-    "verify": "pnpm typecheck && pnpm test && pnpm sabotage"
+    "demo": "node examples/estudio-audiovisual/demo.ts",
+    "evaluate": "node evaluations/evaluate.ts",
+    "sabotage": "node scripts/sabotage.ts && node evaluations/sabotage.ts",
+    "verify": "pnpm typecheck && pnpm test && pnpm evaluate && pnpm sabotage"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
     "@types/pg": "^8.23.1",
+    "ajv": "8.21.0",
+    "ajv-formats": "3.0.1",
     "pg": "^8.23.1",
+    "standardwebhooks": "1.4.2",
     "typescript": "^6.0.3"
   }
 }
