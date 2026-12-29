@@ -1,0 +1,74 @@
+import { createHash } from "node:crypto";
+
+/** A consulta do produto, dentro da transação dele. `(sql, params) => client.query(sql, params)` serve. */
+// `any` de propósito: o formato da linha é o da tabela, e quem o declara é o tipo de retorno de cada função.
+export type Query = (sql: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount: number | null }>;
+
+/** Abre uma transação na organização certa, roda `fn` e confirma; se `fn` lança, desfaz. */
+export type Transact = <T>(fn: (q: Query) => Promise<T>) => Promise<T>;
+
+export type Outcome = "applied" | "not_applied" | "unknown";
+export type Retry = "never" | "same_key" | "after_fix";
+
+/** Um erro com código estável. `retry` usa o vocabulário comum: `never` encerra a execução sem nova tentativa. */
+export class AutonomyError extends Error {
+  readonly code: string;
+  readonly retry: Retry;
+  constructor(code: string, message: string, retry: Retry = "never") {
+    super(message);
+    this.name = "AutonomyError";
+    this.code = code;
+    this.retry = retry;
+  }
+}
+
+const invalid = (message: string): AutonomyError => new AutonomyError("invalid_request", message, "after_fix");
+
+export function requireText(name: string, value: string): string {
+  if (typeof value !== "string" || value.trim() === "") throw invalid(`${name} must be a non-empty string`);
+  return value;
+}
+
+/** Inteiro exato em JavaScript e dentro de `bigint`: dinheiro nunca é fração. */
+export function requireInteger(name: string, value: number, min: number): number {
+  if (!Number.isSafeInteger(value) || value < min) throw invalid(`${name} must be an integer >= ${min}`);
+  return value;
+}
+
+export const DEFAULT_MAX_HOP = 8;
+
+/** `hop` conta travessias entre produtos. Quem envia para outro produto soma 1; quem recebe confere o teto. */
+export function requireHop(hop: number, max: number): number {
+  requireInteger("hop", hop, 0);
+  if (hop > max) throw new AutonomyError("hop_limit_exceeded", `hop ${hop} is above the limit ${max}`);
+  return hop;
+}
+
+/**
+ * JSON com as chaves em ordem: o mesmo conteúdo dá sempre os mesmos bytes. Recusa o que o JSON
+ * trocaria em silêncio (`NaN` vira `null`) e o `U+0000`, que o Postgres não guarda.
+ */
+export function canonicalJson(value: unknown): string {
+  const text = JSON.stringify(value, (_key, item: unknown) => {
+    if (typeof item === "number" && !Number.isFinite(item)) throw invalid("content has a number that JSON cannot represent");
+    if (typeof item === "string" && item.includes("\u0000")) throw invalid("content has a U+0000 character");
+    if (item !== null && typeof item === "object" && !Array.isArray(item)) {
+      return Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+    }
+    return item;
+  });
+  if (text === undefined) throw invalid("content is not JSON");
+  return text;
+}
+
+export const contentHash = (value: unknown): string => `sha256:${createHash("sha256").update(canonicalJson(value)).digest("hex")}`;
+
+/**
+ * Para o que é gravado DEPOIS de um fato (recibo, resultado, erro): tira o `U+0000` em vez de recusar,
+ * porque perder o registro de algo que já aconteceu é pior que perder um caractere.
+ */
+export const storableText = (text: string): string => text.replaceAll("\u0000", "");
+export const storableJson = (value: unknown): string =>
+  JSON.stringify(value ?? null, (_key, item: unknown) => (typeof item === "string" ? storableText(item) : item)) ?? "null";
+
+export const messageOf = (error: unknown): string => storableText(error instanceof Error ? error.message : String(error));

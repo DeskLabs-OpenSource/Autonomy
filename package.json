@@ -1,0 +1,41 @@
+{
+  "name": "@desklabs/autonomy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Módulos pequenos de execução autônoma sobre o Postgres do próprio produto",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@9.15.9",
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "dist",
+    "sql"
+  ],
+  "exports": {
+    ".": "./dist/index.js",
+    "./effects": "./dist/effects.js",
+    "./executions": "./dist/executions.js",
+    "./worker": "./dist/worker.js",
+    "./approvals": "./dist/approvals.js",
+    "./budget": "./dist/budget.js",
+    "./events": "./dist/events.js",
+    "./shared": "./dist/shared.js",
+    "./sql/*": "./sql/*"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "pnpm build",
+    "test": "node --test \"test/*.test.ts\"",
+    "sabotage": "node scripts/sabotage.ts",
+    "verify": "pnpm typecheck && pnpm test && pnpm sabotage"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "pg": "^8.23.1",
+    "typescript": "^6.0.3"
+  }
+}
