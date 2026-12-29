@@ -67,7 +67,7 @@ export async function setup() {
     },
     /** Um processo do estúdio de verdade, com o mesmo banco. */
     async process(): Promise<Running> {
-      const running = await start("estudio", { ...processEnv(db, deps), PROVIDER_URL: world.provider.url, LEASE_SECONDS: "1" });
+      const running = await start("estudio", { ...processEnv(db, deps), PROVIDER_URL: world.provider.url, LEASE_SECONDS: "10" });
       cleanups.push(running.kill);
       return running;
     },

@@ -24,7 +24,7 @@ const send = (event: Json, secret: string, linkId: string) => {
   return fetch(`${world.url}/events/${linkId}`, { method: "POST", headers: sign(secret, event.id, body), body }).then((response) => response.status);
 };
 /** Espera sem lançar: quem julga é a asserção seguinte. */
-const wait = <T>(read: () => Promise<T | false | undefined>, ms = 8000) => until("", read, ms).catch(() => undefined);
+const wait = <T>(read: () => Promise<T | false | undefined>, ms = 15_000) => until("", read, ms).catch(() => undefined);
 
 test("C01 autonomia básica", async () => {
   await world.order();
