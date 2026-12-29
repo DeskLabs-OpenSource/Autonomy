@@ -10,15 +10,20 @@ export type Transact = <T>(fn: (q: Query) => Promise<T>) => Promise<T>;
 export type Outcome = "applied" | "not_applied" | "unknown";
 export type Retry = "never" | "same_key" | "after_fix";
 
-/** Um erro com código estável. `retry` usa o vocabulário comum: `never` encerra a execução sem nova tentativa. */
+/**
+ * Um erro com código estável. `retry` usa o vocabulário comum: `never` encerra a execução sem nova tentativa.
+ * `outcome` é o que se sabe do efeito da execução inteira; ausente, a falha fica `unknown`.
+ */
 export class AutonomyError extends Error {
   readonly code: string;
   readonly retry: Retry;
-  constructor(code: string, message: string, retry: Retry = "never") {
+  readonly outcome: Outcome | undefined;
+  constructor(code: string, message: string, retry: Retry = "never", outcome?: Outcome) {
     super(message);
     this.name = "AutonomyError";
     this.code = code;
     this.retry = retry;
+    this.outcome = outcome;
   }
 }
 
@@ -37,7 +42,7 @@ export function requireInteger(name: string, value: number, min: number): number
 
 export const DEFAULT_MAX_HOP = 8;
 
-/** `hop` conta travessias entre produtos. Quem envia para outro produto soma 1; quem recebe confere o teto. */
+/** `hop` conta travessias entre produtos: 0 se a origem é daqui; o que decorre de mensagem recebida com `n` leva `n + 1`. */
 export function requireHop(hop: number, max: number): number {
   requireInteger("hop", hop, 0);
   if (hop > max) throw new AutonomyError("hop_limit_exceeded", `hop ${hop} is above the limit ${max}`);

@@ -45,6 +45,8 @@ export interface ExecutionContext {
   defer(options: { delay_seconds: number; reason: string }): Promise<never>;
   /** Recusa o trabalho, antes de qualquer efeito. */
   reject(reason: string): Promise<never>;
+  /** Termina em `completed` sem ter feito o que o objetivo pedia (`not_applied`). Quem fez só devolve o valor. */
+  finishWithoutEffect(result: unknown): Promise<never>;
 }
 
 /**
@@ -171,6 +173,7 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
       }),
     defer: (input) => stop((q) => deferExecution(q, lease, { ...input, ...at() })),
     reject: (reason) => stop((q) => rejectExecution(q, lease, { reason, ...at() })),
+    finishWithoutEffect: (result) => stop((q) => completeExecution(q, lease, { result, outcome: "not_applied", ...at() })),
   };
 
   // Uma batida que falha por causa do banco não derruba o trabalho: a próxima tenta de novo, e a posse
@@ -189,7 +192,7 @@ export async function runExecution(tx: Transact, execution: Execution, handler: 
     try {
       const ended = canceling
         ? await tx((q) => confirmCancel(q, lease, at()))
-        : await tx((q) => failExecution(q, lease, { error: messageOf(error), permanent: error instanceof AutonomyError && error.retry === "never", ...at() }));
+        : await tx((q) => failExecution(q, lease, { error: messageOf(error), ...(error instanceof AutonomyError && { permanent: error.retry === "never", outcome: error.outcome }), ...at() }));
       return ended.state;
     } catch (ending) {
       if (ending instanceof AutonomyError && ending.code === "lease_lost") return "lease_lost";

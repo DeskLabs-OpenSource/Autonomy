@@ -43,6 +43,8 @@ const CASES: Sabotage[] = [
   { file: "src/worker.ts", find: "    if (done) return done;\n    const { rows }", replace: "    const { rows }", test: "executions", falls: "a retomada continua do passo" },
   { file: "src/worker.ts", find: "if (!held.rows[0]) throw loseLease();", replace: "", test: "executions", falls: "quem perdeu a posse não grava" },
   { file: "src/worker.ts", find: "Promise.race([running, leaseGone])", replace: "running", test: "executions", falls: "handler travado que ignora" },
+  { file: "src/worker.ts", find: ', outcome: "not_applied", ...at()', replace: ", ...at()", test: "executions", falls: "quem trabalha diz quando nada foi feito" },
+  { file: "src/worker.ts", find: ", outcome: error.outcome }", replace: " }", test: "executions", falls: "quem trabalha diz quando nada foi feito" },
   // approvals
   { file: "src/approvals.ts", find: "and state = 'approved' and consumed_at is null and expires_at", replace: "and state = 'approved' and expires_at", test: "approvals", falls: "aprovado, o conteúdo exato" },
   { file: "src/approvals.ts", find: "and consumed_at is null and expires_at > ${NOW(4)}", replace: "and consumed_at is null and ${NOW(4)} is not null", test: "approvals", falls: "o prazo é conferido no ato do consumo" },

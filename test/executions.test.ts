@@ -299,6 +299,17 @@ test("recusar o trabalho não abre pendência", async () => {
   assert.equal((await org((q) => listPendingItems(q))).length, 0);
 });
 
+test("quem trabalha diz quando nada foi feito, terminando ou falhando", async () => {
+  const outcomeOf = async (handler: Handler) => {
+    const { id } = await submit({ now: new Date() });
+    await work({ video: handler });
+    return get(id).then((execution) => [execution.state, execution.outcome]);
+  };
+  assert.deepEqual(await outcomeOf(async (ctx) => ctx.finishWithoutEffect({ motivo: "negado" })), ["completed", "not_applied"]);
+  assert.deepEqual(await outcomeOf(async () => { throw new AutonomyError("capability_unavailable", "x", "never", "not_applied"); }), ["failed", "not_applied"]);
+  assert.deepEqual(await outcomeOf(async () => { throw new AutonomyError("internal", "x"); }), ["failed", "unknown"]);
+});
+
 const child = (agent: string, extra = {}) => ({ kind: "parte", agent, goal: `parte de ${agent}`, now: T0, ...extra });
 
 test("EXPERIMENTAL: ciclo, profundidade e orçamento barram a delegação", async () => {
