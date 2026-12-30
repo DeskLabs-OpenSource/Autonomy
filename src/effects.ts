@@ -46,7 +46,10 @@ export interface NotApplied {
   retryable?: boolean;
 }
 
-/** O que ESTA chamada concluiu. Só diga `not_applied` quando souber que ela não fez nada; na dúvida, `unknown`. */
+/**
+ * O que ESTA chamada concluiu. Só diga `not_applied` quando souber que ela não fez **e não vai fazer** nada: um
+ * pedido que ainda pode estar numa fila do outro lado é `unknown`, como toda dúvida.
+ */
 export type SendResult = { outcome: "applied"; receipt?: unknown } | NotApplied | { outcome: "unknown"; reason: string };
 
 /**
